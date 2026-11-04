@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "busbar-export-prometheus"
+version = "1.6.0"
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The prometheus export sink: renders core's metric snapshot as the Prometheus text exposition for /metrics and /metrics/hooks. Linked into a custom build, or dropped in as a signed tarball, with one header and one contract."
+license.workspace = true
+
+[lib]
+# rlib only: the logic and its header. A build that LINKS this crate registers `PLUGIN` (no symbol is
+# exported from here); the dropped-in cdylib is `busbar-export-prometheus-plugin` (same repo), which
+# exports the same header as `busbar_plugin`.
+crate-type = ["rlib"]
+
+[dependencies]
+# The ONE busbar crate a plugin names: the MIN-3 interface (IF §1, rule 1a). Selected by the ref in
+# `.busbar-ref`; the exact commit is locked in Cargo.lock.
+busbar-plugin-sdk = { workspace = true }
+# The settings shape this sink validates (`buffer_seconds`, `key_gauge_limit`) is parsed with serde so
+# its refusals read exactly as the configuration's own settings errors always have.
+serde = { workspace = true }
+sonic-rs = { workspace = true }
+
+[dev-dependencies]
+# The fleet map hasher, seeded by the hash-order determinism test.
+foldhash = { workspace = true }
+metrics-exporter-prometheus = { workspace = true }
+# Schema validation in tests, through testing/settings/integer_token.rs only (no test names serde_json).
+jsonschema = { workspace = true }
+
+[features]
+# TEST HARNESS ONLY: the host side of the SDK, for the wire golden recorder in the plugin crate's tests (it drives the
+# linked image through its real entries). Listed in `[workspace.metadata.busbar] test-only-features`, so no shipped
+# build has it.
+golden = ["busbar-plugin-sdk/host"]
+
+[lints]
+workspace = true
