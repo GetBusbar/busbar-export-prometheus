@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "buffer_seconds"
+  ],
+  "properties": {
+    "buffer_seconds": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 18446744073709551615,
+      "description": "Retention window of the rolling quantile summary, in seconds.",
+      "x-busbar-public": true,
+      "x-busbar-recorder": "retention_seconds",
+      "x-busbar-integer-token": "unsigned"
+    },
+    "key_gauge_limit": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615,
+      "default": 2000,
+      "description": "Maximum number of virtual keys projected into per-key gauges on each scrape (each key can produce several series).",
+      "x-busbar-public": true,
+      "x-busbar-recorder": "key_gauge_limit",
+      "x-busbar-integer-token": "unsigned"
+    }
+  },
+  "x-busbar-settings-profile": "integer-token-v1"
+}
