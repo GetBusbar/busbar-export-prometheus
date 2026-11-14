@@ -716,7 +716,7 @@ fn lifecycle_and_configured_examples_cross_both_real_doors() {
             "the second instance's limits finding is leased"
         );
         let mut unique = leases.clone();
-        unique.sort_unstable();
+        unique.sort();
         unique.dedup();
         assert_eq!(unique.len(), leases.len());
         for (index, lease) in leases.iter().chain(leases.first()).enumerate() {
@@ -896,7 +896,7 @@ fn declared_needs_and_requested_profile_match_the_actual_plugin() {
         .iter()
         .map(|need| need.transport.as_str())
         .collect();
-    actual.sort_unstable();
+    actual.sort();
     actual.dedup();
     let mut declared: Vec<_> = declares["needs"]
         .as_array()
@@ -904,7 +904,7 @@ fn declared_needs_and_requested_profile_match_the_actual_plugin() {
         .iter()
         .map(|name| name.as_str().expect("transport name"))
         .collect();
-    declared.sort_unstable();
+    declared.sort();
     declared.dedup();
     assert_eq!(actual, declared);
     assert!(

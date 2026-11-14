@@ -81,7 +81,7 @@ fn shared_raw_kind_vector_matches_the_external_recorder_bytes() {
     // expected bytes, and duplicates remain observable.
     fn wire_lines(text: &str) -> Vec<&str> {
         let mut lines: Vec<_> = text.lines().filter(|line| !line.is_empty()).collect();
-        lines.sort_unstable();
+        lines.sort();
         lines
     }
     assert_eq!(
