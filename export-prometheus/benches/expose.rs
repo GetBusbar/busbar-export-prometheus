@@ -313,7 +313,7 @@ fn measure(reps: usize, mut f: impl FnMut()) -> Stats {
         f();
         t.push(thread_cpu_ns() - s);
     }
-    t.sort_unstable();
+    t.sort();
     Stats {
         p50: t[t.len() / 2],
         p99: t[t.len() * 99 / 100],
