@@ -116,7 +116,7 @@ impl From<ServiceError> for ReadError {
     }
 }
 
-fn read_buffer(bytes: usize) -> Result<impl std::ops::DerefMut<Target = [u64]>, ReadError> {
+fn read_buffer(bytes: usize) -> Result<impl std::ops::DerefMut<Target = Vec<u64>>, ReadError> {
     crate::custody::words(bytes).ok_or(ReadError::NoMemory)
 }
 
