@@ -27,6 +27,8 @@ serde_json = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+# The fleet map hasher, seeded by the hash-order determinism test.
+foldhash = { workspace = true }
 metrics = { workspace = true }
 metrics-util = { workspace = true, features = ["recency"] }
 metrics-exporter-prometheus = { workspace = true }

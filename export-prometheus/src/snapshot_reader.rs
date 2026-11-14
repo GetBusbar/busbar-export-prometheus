@@ -118,20 +118,20 @@ fn value_end(escaped: &str) -> Option<usize> {
 }
 
 fn unescape(value: &str, quotes: bool) -> Result<String, String> {
-    let mut out = zeroize::Zeroizing::new(String::with_capacity(value.len()));
+    let mut out = busbar_contract::secure::SecureString::with_capacity(value.len());
     let mut chars = value.chars();
     while let Some(c) = chars.next() {
-        if c == '\\' {
-            let c = match chars.next() {
+        let c = if c == '\\' {
+            match chars.next() {
                 Some('\\') => '\\',
                 Some('n') => '\n',
                 Some('"') if quotes => '"',
                 _ => return Err("invalid exposition escape".into()),
-            };
-            busbar_contract::secure::append_str(&mut out, c.encode_utf8(&mut [0; 4]));
+            }
         } else {
-            busbar_contract::secure::append_str(&mut out, c.encode_utf8(&mut [0; 4]));
-        }
+            c
+        };
+        out.push(c);
     }
-    Ok(std::mem::take(&mut *out))
+    Ok(out.into_string())
 }

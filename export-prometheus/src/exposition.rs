@@ -53,6 +53,13 @@ pub(crate) struct Snapshot<'a> {
     /// labels, its series, are then complete), or at the latest when the next sample or family
     /// opens.
     placed: usize,
+    /// The host exposition's blocks ([`whole`]), each over a range of `order`: the view's own
+    /// buffers, cleared and refilled by each plan, reserved on the first.
+    blocks: Vec<Block>,
+    /// The samples of `blocks`, block by block, each block's in its series order.
+    order: Vec<usize>,
+    /// The scratch [`whole`] merges a block's families' samples in, reused across blocks.
+    merged: Vec<usize>,
 }
 
 /// Wipe a text this view copied; a borrowed text stays its owner's to wipe.
@@ -135,6 +142,9 @@ impl<'a> Snapshot<'a> {
             by_name: Vec::with_capacity(families),
             series: Vec::with_capacity(samples),
             placed: 0,
+            blocks: Vec::new(),
+            order: Vec::new(),
+            merged: Vec::new(),
         }
     }
 
@@ -262,7 +272,7 @@ impl Count {
     }
 }
 
-impl Sink for String {
+impl Sink for busbar_contract::secure::SecureString {
     fn put(&mut self, s: &str) {
         self.push_str(s);
     }
@@ -274,20 +284,57 @@ impl Sink for busbar_contract::abi::sdk::HostBuf<'_, u8> {
     }
 }
 
-/// One family block of the rendering: the family whose header it writes, and its samples, as a
-/// range of [`Plan::order`].
+/// One family block of the host exposition: the family whose header it writes, and its samples,
+/// as a range of [`Snapshot::order`].
 struct Block {
     header: usize,
     samples: Range<usize>,
 }
 
-/// The rendering's stable order over a [`Snapshot`]: which header each block writes and which
-/// samples, in what order.
+/// A block's samples, in the order the exposition writes them: the hook exposition's as handed
+/// (a family's own range), the host exposition's as [`whole`] ordered them.
+enum Rows<'s> {
+    Handed(Range<usize>),
+    Ordered(std::slice::Iter<'s, usize>),
+}
+
+impl Iterator for Rows<'_> {
+    type Item = usize;
+    fn next(&mut self) -> Option<usize> {
+        match self {
+            Self::Handed(range) => range.next(),
+            Self::Ordered(order) => order.next().copied(),
+        }
+    }
+}
+
+impl<'a> Snapshot<'a> {
+    /// Every block of the exposition in order, handed to `each` with its header family and its
+    /// samples: the host exposition's ([`whole`]) from the view's plan buffers, the hook
+    /// exposition's ([`hooks`]) straight off the name order.
+    fn each_block<'s>(&'s self, whole: bool, mut each: impl FnMut(&'s Family<'a>, Rows<'s>)) {
+        if whole {
+            for block in &self.blocks {
+                each(
+                    &self.families[block.header],
+                    Rows::Ordered(self.order[block.samples.clone()].iter()),
+                );
+            }
+        } else {
+            for &f in &self.by_name {
+                let family = &self.families[f];
+                each(family, Rows::Handed(family.samples.clone()));
+            }
+        }
+    }
+}
+
+/// The rendering's stable order over a [`Snapshot`]: the host exposition's (its blocks laid out in
+/// the view's own buffers) or the hook exposition's.
 pub(crate) struct Plan<'s, 'a> {
     snapshot: &'s Snapshot<'a>,
-    blocks: Vec<Block>,
-    order: Vec<usize>,
-    blank_line: bool,
+    /// The host exposition ([`whole`]): its blocks, and a blank line closing each.
+    whole: bool,
 }
 
 /// A family kind's place in the stable order: counters, then gauges, then distributions
@@ -320,18 +367,24 @@ fn aside(kind: &str) -> Option<&'static str> {
 /// `quantile` set aside), duplicates and equal series kept in the order handed.
 ///
 /// Both orders were kept as the snapshot filled ([`Snapshot`]): the families are read in it, and
-/// a block's families' samples, each family's already in series order, are merged.
-pub(crate) fn whole<'s, 'a>(snapshot: &'s Snapshot<'a>) -> Plan<'s, 'a> {
+/// a block's families' samples, each family's already in series order, are merged. The blocks and
+/// their order are laid out in the view's own buffers, cleared first.
+pub(crate) fn whole<'s, 'a>(snapshot: &'s mut Snapshot<'a>) -> Plan<'s, 'a> {
     debug_assert_eq!(
         snapshot.placed,
         snapshot.samples.len(),
         "every sample placed"
     );
-    let families = &snapshot.families;
-    let ranked = &snapshot.by_kind;
-    let mut blocks = Vec::with_capacity(ranked.len());
-    let mut order = Vec::with_capacity(snapshot.samples.len());
-    let mut merged: Vec<usize> = Vec::new();
+    let mut blocks = std::mem::take(&mut snapshot.blocks);
+    let mut order = std::mem::take(&mut snapshot.order);
+    let mut merged = std::mem::take(&mut snapshot.merged);
+    blocks.clear();
+    order.clear();
+    blocks.reserve(snapshot.by_kind.len());
+    order.reserve(snapshot.samples.len());
+    let view: &Snapshot<'a> = snapshot;
+    let families = &view.families;
+    let ranked = &view.by_kind;
     let mut start = 0;
     while start < ranked.len() {
         let first = &families[ranked[start]];
@@ -350,7 +403,7 @@ pub(crate) fn whole<'s, 'a>(snapshot: &'s Snapshot<'a>) -> Plan<'s, 'a> {
             .unwrap_or(group[0]);
         let from = order.len();
         for &f in group {
-            let run = &snapshot.series[families[f].samples.clone()];
+            let run = &view.series[families[f].samples.clone()];
             if order.len() == from {
                 order.extend_from_slice(run);
                 continue;
@@ -361,7 +414,7 @@ pub(crate) fn whole<'s, 'a>(snapshot: &'s Snapshot<'a>) -> Plan<'s, 'a> {
             merged.reserve(order.len() - from + run.len());
             let (mut i, mut j) = (from, 0);
             while i < order.len() && j < run.len() {
-                if snapshot.series_cmp(run[j], order[i], first.kind) == Ordering::Less {
+                if view.series_cmp(run[j], order[i], first.kind) == Ordering::Less {
                     merged.push(run[j]);
                     j += 1;
                 } else {
@@ -380,30 +433,21 @@ pub(crate) fn whole<'s, 'a>(snapshot: &'s Snapshot<'a>) -> Plan<'s, 'a> {
         });
         start = end;
     }
+    snapshot.blocks = blocks;
+    snapshot.order = order;
+    snapshot.merged = merged;
     Plan {
         snapshot,
-        blocks,
-        order,
-        blank_line: true,
+        whole: true,
     }
 }
 
 /// The hook exposition's order: families by name, each family's samples in the order handed, no
-/// blank line between families.
-pub(crate) fn hooks<'s, 'a>(snapshot: &'s Snapshot<'a>) -> Plan<'s, 'a> {
-    let families = &snapshot.families;
-    let mut order = Vec::with_capacity(snapshot.samples.len());
-    order.extend(0..snapshot.samples.len());
-    let mut blocks = Vec::with_capacity(snapshot.by_name.len());
-    blocks.extend(snapshot.by_name.iter().map(|&f| Block {
-        header: f,
-        samples: families[f].samples.clone(),
-    }));
+/// blank line between families. Both are the view's already: nothing is laid out.
+pub(crate) fn hooks<'s, 'a>(snapshot: &'s mut Snapshot<'a>) -> Plan<'s, 'a> {
     Plan {
         snapshot,
-        blocks,
-        order,
-        blank_line: false,
+        whole: false,
     }
 }
 
@@ -412,8 +456,8 @@ impl Plan<'_, '_> {
     /// blank line when the exposition closes families with one.
     pub(crate) fn write(&self, out: &mut impl Sink) {
         let snap = self.snapshot;
-        for block in &self.blocks {
-            let f = &snap.families[block.header];
+        let blank_line = self.whole;
+        snap.each_block(self.whole, |f, rows| {
             if let Some(help) = &f.help {
                 out.put("# HELP ");
                 out.put(&f.name);
@@ -426,7 +470,7 @@ impl Plan<'_, '_> {
             out.put(" ");
             out.put(f.kind);
             out.put("\n");
-            for &s in &self.order[block.samples.clone()] {
+            for s in rows {
                 let s = &snap.samples[s];
                 out.put(&s.name);
                 let labels = snap.labels_of(s);
@@ -447,19 +491,19 @@ impl Plan<'_, '_> {
                 out.put(&s.value);
                 out.put("\n");
             }
-            if self.blank_line {
+            if blank_line {
                 out.put("\n");
             }
-        }
+        });
     }
 
     /// The rendering's exact size in bytes: what [`Self::write`] writes, counted per line rather
     /// than per piece (held to it by the exactly-sized buffers every rendering asserts).
     pub(crate) fn len(&self) -> usize {
         let snap = self.snapshot;
+        let blank_line = self.whole;
         let mut n = Count(0);
-        for block in &self.blocks {
-            let f = &snap.families[block.header];
+        snap.each_block(self.whole, |f, rows| {
             if let Some(help) = &f.help {
                 // `# HELP ` name ` ` help `\n`
                 n.add(9);
@@ -470,7 +514,7 @@ impl Plan<'_, '_> {
             n.add(9);
             n.add(f.name.len());
             n.add(f.kind.len());
-            for &s in &self.order[block.samples.clone()] {
+            for s in rows {
                 let s = &snap.samples[s];
                 // name ` ` value `\n`
                 n.add(2);
@@ -487,10 +531,10 @@ impl Plan<'_, '_> {
                     }
                 }
             }
-            if self.blank_line {
+            if blank_line {
                 n.add(1);
             }
-        }
+        });
         n.0
     }
 }

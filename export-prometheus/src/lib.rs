@@ -22,6 +22,8 @@
     )
 )]
 pub(crate) mod door;
+// The door's cold code (refusal words, check findings), outside the marker.
+mod cold;
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -74,9 +76,9 @@ use busbar_contract::abi::sdk::export::second_instances;
 use busbar_contract::abi::sdk::life::settings_as;
 #[cfg(test)]
 use busbar_contract::abi::sdk::MetricFamily;
+use busbar_contract::secure::SecureString;
 use exposition::Snapshot;
 use std::borrow::Cow;
-use zeroize::Zeroizing;
 
 /// The limits check across every configured instance, in configuration order: the sink states the
 /// `one_instance` mark, so each extra instance is refused, naming the first.
@@ -214,28 +216,28 @@ fn view_declared(families: &[MetricFamily], names: bool) -> Snapshot<'_> {
 /// The rendering of `plan` into an owned buffer of EXACTLY its size, reserved before any private
 /// label is copied: string growth never releases a prior unwiped allocation.
 #[cfg(test)]
-pub(crate) fn render_plan(plan: &exposition::Plan<'_, '_>) -> Zeroizing<String> {
+pub(crate) fn render_plan(plan: &exposition::Plan<'_, '_>) -> SecureString {
     render_exact(plan, plan.len())
 }
 
 /// [`render_plan`] with the size already counted (`len == plan.len()`).
-pub(crate) fn render_exact(plan: &exposition::Plan<'_, '_>, len: usize) -> Zeroizing<String> {
-    let mut out = Zeroizing::new(String::with_capacity(len));
-    plan.write(&mut *out);
+pub(crate) fn render_exact(plan: &exposition::Plan<'_, '_>, len: usize) -> SecureString {
+    let mut out = SecureString::with_capacity(len);
+    plan.write(&mut out);
     debug_assert_eq!(out.len(), len);
     out
 }
 
 /// The buffer [`render_owned`] / [`render_hooks_owned`] reserve: the exact rendering size.
 #[cfg(test)]
-fn render_buffer(families: &[MetricFamily], blank_line: bool) -> Zeroizing<String> {
-    let snapshot = view_declared(families, blank_line);
+fn render_buffer(families: &[MetricFamily], blank_line: bool) -> SecureString {
+    let mut snapshot = view_declared(families, blank_line);
     let plan = if blank_line {
-        exposition::whole(&snapshot)
+        exposition::whole(&mut snapshot)
     } else {
-        exposition::hooks(&snapshot)
+        exposition::hooks(&mut snapshot)
     };
-    Zeroizing::new(String::with_capacity(plan.len()))
+    SecureString::with_capacity(plan.len())
 }
 
 /// Render the host's HOOK families (`/metrics/hooks`, the export kind's `scrape` with
@@ -244,13 +246,12 @@ fn render_buffer(families: &[MetricFamily], blank_line: bool) -> Zeroizing<Strin
 /// number is written as the host spelled it.
 #[cfg(test)]
 pub(crate) fn render_hooks(families: &[MetricFamily]) -> String {
-    let mut out = render_hooks_owned(families);
-    std::mem::take(&mut *out)
+    render_hooks_owned(families).into_string()
 }
 
 #[cfg(test)]
-pub(crate) fn render_hooks_owned(families: &[MetricFamily]) -> Zeroizing<String> {
-    render_plan(&exposition::hooks(&view_declared(families, false)))
+pub(crate) fn render_hooks_owned(families: &[MetricFamily]) -> SecureString {
+    render_plan(&exposition::hooks(&mut view_declared(families, false)))
 }
 
 /// The Prometheus text exposition of the snapshot: `# HELP`, `# TYPE`, the samples and the
@@ -259,13 +260,12 @@ pub(crate) fn render_hooks_owned(families: &[MetricFamily]) -> Zeroizing<String>
 /// and each family's series by their labels.
 #[cfg(test)]
 pub(crate) fn render(families: &[MetricFamily]) -> String {
-    let mut out = render_owned(families);
-    std::mem::take(&mut *out)
+    render_owned(families).into_string()
 }
 
 #[cfg(test)]
-pub(crate) fn render_owned(families: &[MetricFamily]) -> Zeroizing<String> {
-    render_plan(&exposition::whole(&view_declared(families, true)))
+pub(crate) fn render_owned(families: &[MetricFamily]) -> SecureString {
+    render_plan(&exposition::whole(&mut view_declared(families, true)))
 }
 
 /// The reference renderer's family writer, for tests that render in a supplied order.

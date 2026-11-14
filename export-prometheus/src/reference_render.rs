@@ -8,12 +8,12 @@
 
 use crate::encoding;
 use busbar_contract::abi::sdk::{MetricFamily, MetricSample};
+use busbar_contract::secure::SecureString;
 use std::fmt::Write as _;
-use zeroize::Zeroizing;
 
 /// Reserve the complete rendering before copying any private label. String growth must never
 /// release a prior unwiped allocation. All additions are checked before an output owner exists.
-pub(crate) fn render_buffer(families: &[MetricFamily], blank_line: bool) -> Zeroizing<String> {
+pub(crate) fn render_buffer(families: &[MetricFamily], blank_line: bool) -> SecureString {
     let mut bytes = 0usize;
     let mut add = |n: usize| {
         bytes = bytes
@@ -47,7 +47,7 @@ pub(crate) fn render_buffer(families: &[MetricFamily], blank_line: bool) -> Zero
             add(1);
         }
     }
-    Zeroizing::new(String::with_capacity(bytes))
+    SecureString::with_capacity(bytes)
 }
 
 /// One family in the Prometheus TEXT exposition format: `# HELP` (when present), `# TYPE`, the
@@ -55,7 +55,7 @@ pub(crate) fn render_buffer(families: &[MetricFamily], blank_line: bool) -> Zero
 /// with one; the hook exposition does not). Every label value and number is written as the snapshot
 /// carries it.
 pub(crate) fn write_family<'a>(
-    out: &mut String,
+    out: &mut SecureString,
     f: &MetricFamily,
     samples: impl Iterator<Item = &'a MetricSample>,
     blank_line: bool,
@@ -83,7 +83,7 @@ pub(crate) fn write_family<'a>(
     }
 }
 
-pub(crate) fn render_hooks_owned(families: &[MetricFamily]) -> Zeroizing<String> {
+pub(crate) fn render_hooks_owned(families: &[MetricFamily]) -> SecureString {
     let encoded = encoding::encode(families, false);
     let families = &encoded.0;
     let mut ordered: Vec<&MetricFamily> = families.iter().collect();
@@ -95,7 +95,7 @@ pub(crate) fn render_hooks_owned(families: &[MetricFamily]) -> Zeroizing<String>
     out
 }
 
-pub(crate) fn render_owned(families: &[MetricFamily]) -> Zeroizing<String> {
+pub(crate) fn render_owned(families: &[MetricFamily]) -> SecureString {
     let encoded = encoding::encode(families, true);
     let families = &encoded.0;
     let mut out = render_buffer(families, true);

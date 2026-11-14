@@ -12,11 +12,11 @@ use super::*;
 
 /// Renders the snapshot in its supplied order without sorting.
 fn render_exposition(families: &[MetricFamily]) -> String {
-    let mut out = String::new();
+    let mut out = busbar_contract::secure::SecureString::new();
     for f in families {
         write_family(&mut out, f, f.samples.iter(), true);
     }
-    out
+    out.into_string()
 }
 use busbar_contract::abi::sdk::MetricSample;
 
@@ -163,30 +163,9 @@ fn it_declares_no_series_code_or_destination() {
     assert_eq!((NAME, ALIAS), ("busbar-export-prometheus", "prometheus"));
 }
 
-/// A `BuildHasher` whose seed is the test's to choose, so "a different hash seed" is a fact of the
-/// test and not a coin the process flips: FNV-1a over the bytes, the seed folded into the basis.
-#[derive(Clone, Copy)]
-struct Seeded(u64);
-
-struct SeededHasher(u64);
-
-impl std::hash::Hasher for SeededHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for b in bytes {
-            self.0 = (self.0 ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
-        }
-    }
-}
-
-impl std::hash::BuildHasher for Seeded {
-    type Hasher = SeededHasher;
-    fn build_hasher(&self) -> SeededHasher {
-        SeededHasher(0xcbf2_9ce4_8422_2325 ^ self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15))
-    }
-}
+/// The fleet's map hasher under a seed the test chooses, so "a different hash seed" is a fact of
+/// the test and not a coin the process flips.
+type Seeded = foldhash::fast::FixedState;
 
 /// The recorder's snapshot as a hash-ordered recorder hands it over under `seed`: families in its
 /// map's order, and each family's series in its map's order — a histogram series (buckets
@@ -205,11 +184,11 @@ fn snapshot_under(seed: u64) -> Vec<MetricFamily> {
         "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel",
     ];
     let mut families: std::collections::HashMap<String, Vec<Vec<MetricSample>>, Seeded> =
-        std::collections::HashMap::with_hasher(Seeded(seed));
+        std::collections::HashMap::with_hasher(Seeded::with_seed(seed));
     for i in 0..12 {
         let name = format!("busbar_family_{i:02}_total");
         let mut series: std::collections::HashMap<&str, Vec<MetricSample>, Seeded> =
-            std::collections::HashMap::with_hasher(Seeded(seed ^ i));
+            std::collections::HashMap::with_hasher(Seeded::with_seed(seed ^ i));
         for pool in pools {
             series.insert(pool, vec![sample(&name, &[("pool", pool)], "1")]);
         }
@@ -217,7 +196,7 @@ fn snapshot_under(seed: u64) -> Vec<MetricFamily> {
     }
     let hist = "busbar_latency_seconds";
     let mut series: std::collections::HashMap<&str, Vec<MetricSample>, Seeded> =
-        std::collections::HashMap::with_hasher(Seeded(seed.rotate_left(7)));
+        std::collections::HashMap::with_hasher(Seeded::with_seed(seed.rotate_left(7)));
     for pool in pools {
         series.insert(
             pool,

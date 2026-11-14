@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! Prometheus owns metric identifier normalization and text escaping.
+use busbar_contract::secure::SecureString;
+
 #[cfg(test)]
 use busbar_contract::abi::sdk::{MetricFamily, MetricSample};
 #[cfg(test)]
@@ -12,26 +14,26 @@ pub(super) fn sanitized(s: &str, colon: bool) -> String {
         c.is_ascii_alphabetic() || c == '_' || (colon && c == ':') || (i > 0 && c.is_ascii_digit())
     };
 
-    let mut out = crate::custody::text(s.len());
+    let mut out = SecureString::with_capacity(s.len());
     for (i, c) in s.chars().enumerate() {
         let c = if ok(i, c) { c } else { '_' };
-        busbar_contract::secure::append_str(&mut out, c.encode_utf8(&mut [0; 4]));
+        out.push(c);
     }
-    std::mem::take(&mut *out)
+    out.into_string()
 }
 
 pub(super) fn escaped(s: &str, quotes: bool) -> String {
     let capacity = s.len().checked_mul(2).expect("metric escape size overflow");
-    let mut out = crate::custody::text(capacity);
+    let mut out = SecureString::with_capacity(capacity);
     for c in s.chars() {
         match c {
-            '\n' => busbar_contract::secure::append_str(&mut out, "\\n"),
-            '"' if quotes => busbar_contract::secure::append_str(&mut out, "\\\""),
-            '\\' => busbar_contract::secure::append_str(&mut out, "\\\\"),
-            c => busbar_contract::secure::append_str(&mut out, c.encode_utf8(&mut [0; 4])),
+            '\n' => out.push_str("\\n"),
+            '"' if quotes => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c => out.push(c),
         }
     }
-    std::mem::take(&mut *out)
+    out.into_string()
 }
 
 /// The reference renderer's encoded copies (tests only), wiped on drop.

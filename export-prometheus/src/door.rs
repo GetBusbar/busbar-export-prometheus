@@ -23,6 +23,7 @@ use busbar_contract::abi::sdk::door::{abi_str, alias, statement};
 use busbar_contract::abi::sdk::export::{instance_names, tail, Quiet};
 use busbar_contract::abi::sdk::life::{Held, Life, Refreshed, Refusal};
 use busbar_contract::abi::sdk::{Instance, Lent, Out, Safe, SafeSlot, ServiceError, Services};
+use busbar_contract::secure::SecureString;
 use std::borrow::Cow;
 
 use crate::exposition::{self, Snapshot};
@@ -116,7 +117,7 @@ impl From<ServiceError> for ReadError {
     }
 }
 
-fn read_buffer(bytes: usize) -> Result<impl std::ops::DerefMut<Target = Vec<u64>>, ReadError> {
+fn read_buffer(bytes: usize) -> Result<crate::custody::Words, ReadError> {
     crate::custody::words(bytes).ok_or(ReadError::NoMemory)
 }
 
@@ -211,8 +212,8 @@ impl Life for Prometheus {
 
 /// The text `s` names, through the SDK's safe lend; `None` when it is absent (a NULL string).
 /// UTF-8 text is BORROWED from the host's lend. Bytes that are not UTF-8 read lossily into a
-/// buffer sized for the worst case up front (an invalid sequence of one or more bytes becomes one
-/// 3-byte U+FFFD), so the copy never reallocates and so never frees an unwiped prefix of it.
+/// wiping copy sized for the worst case up front ([`crate::custody::lossy`]), so the copy never
+/// reallocates and so never frees an unwiped prefix of it.
 fn text(s: Lent<'_, AbiStr>) -> Option<Cow<'_, str>> {
     if s.is_absent() {
         return None;
@@ -221,14 +222,7 @@ fn text(s: Lent<'_, AbiStr>) -> Option<Cow<'_, str>> {
     if let Ok(t) = std::str::from_utf8(bytes) {
         return Some(Cow::Borrowed(t));
     }
-    let mut out = String::with_capacity(bytes.len().checked_mul(3)?);
-    for chunk in bytes.utf8_chunks() {
-        out.push_str(chunk.valid());
-        if !chunk.invalid().is_empty() {
-            out.push(char::REPLACEMENT_CHARACTER);
-        }
-    }
-    Some(Cow::Owned(out))
+    crate::custody::lossy(bytes).map(Cow::Owned)
 }
 
 /// The snapshot `input` lends, in the order the host gave it, viewed in place through the SDK's
@@ -282,13 +276,13 @@ impl SafeSlot for Scrape {
         mut out: Out<'_, ScrapeOut>,
     ) -> Outcome {
         let hooks = input.head.flags & SCRAPE_FLAG_HOOK_FAMILIES != 0;
-        let Some(snapshot) = families(input, !hooks) else {
+        let Some(mut snapshot) = families(input, !hooks) else {
             return out.fail(Refusal::failed(SCRAPE_UNNAMED));
         };
         let plan = if hooks {
-            exposition::hooks(&snapshot)
+            exposition::hooks(&mut snapshot)
         } else {
-            exposition::whole(&snapshot)
+            exposition::whole(&mut snapshot)
         };
         let len = plan.len();
         if len as u64 > HARD_MAX_BYTES {
@@ -381,10 +375,7 @@ impl SafeSlot for Check {
         }
         let lines = crate::check_limits(&instance_names(input));
         if !lines.is_empty() {
-            let mut json = Vec::new();
-            if serde_json::to_writer(&mut json, &lines).is_err() {
-                json.clear();
-            }
+            let json = crate::cold::findings_json(&lines);
             out.lease(|o| &o.findings, h.leases(), json, BLOB_JSON);
         }
         Outcome::Ready
@@ -409,7 +400,7 @@ const NOT_READY_HEADERS: &[AbiStr] = &[abi_str("retry-after"), abi_str("1")];
 type Exposition = (
     u32,
     &'static [AbiStr],
-    for<'s, 'a> fn(&'s Snapshot<'a>) -> exposition::Plan<'s, 'a>,
+    for<'s, 'a> fn(&'s mut Snapshot<'a>) -> exposition::Plan<'s, 'a>,
 );
 
 /// `serve`: the sink's own two routes, over the host snapshot service.
@@ -448,15 +439,15 @@ impl SafeSlot for Serve {
         let (status, headers, body) = match read {
             Ok(Some(families)) => {
                 // The host exposition normalizes identifiers; the hook exposition keeps them.
-                let snapshot = crate::view(&families.0, scope == SNAPSHOT_SCOPE_WHOLE);
-                let plan = render(&snapshot);
+                let mut snapshot = crate::view(&families.0, scope == SNAPSHOT_SCOPE_WHOLE);
+                let plan = render(&mut snapshot);
                 let len = plan.len();
                 if len as u64 > HARD_MAX_BYTES {
                     return out.fail(Refusal::failed(OVER_LIMIT));
                 }
                 (200u16, headers, crate::render_exact(&plan, len))
             }
-            Ok(None) => (503u16, NOT_READY_HEADERS, crate::custody::empty()),
+            Ok(None) => (503u16, NOT_READY_HEADERS, SecureString::new()),
             Err(e) => {
                 let cause = match e {
                     ReadError::NoMemory => READ_NO_MEMORY,
@@ -474,12 +465,7 @@ impl SafeSlot for Serve {
                 } else {
                     "WHOLE"
                 };
-                let mut refusal = String::with_capacity(cause.len() + scope.len() + 9);
-                refusal.push_str(cause);
-                refusal.push_str(" (scope ");
-                refusal.push_str(scope);
-                refusal.push(')');
-                return out.fail(Refusal::failed(refusal));
+                return out.fail(crate::cold::read_refusal(cause, scope));
             }
         };
         out.set(|o| &o.status_code, status);
@@ -488,11 +474,10 @@ impl SafeSlot for Serve {
         if body.is_empty() {
             out.keep(h.leases(), ());
         } else {
-            let mut body = body;
             out.lease_secret(
                 |o| &o.body,
                 h.leases(),
-                std::mem::take(&mut *body).into_bytes(),
+                body.into_bytes().into_vec(),
                 BLOB_OCTETS,
             );
         }

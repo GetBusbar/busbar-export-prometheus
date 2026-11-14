@@ -7,27 +7,58 @@
 //! decided in this one place.
 
 use std::borrow::Cow;
-use zeroize::{Zeroize, Zeroizing};
 
-/// An empty wiping text with room for `capacity` bytes, reserved at once so growth never releases a
-/// prior unwiped allocation.
-pub(crate) fn text(capacity: usize) -> Zeroizing<String> {
-    Zeroizing::new(String::with_capacity(capacity))
+use busbar_contract::secure::SecureString;
+use zeroize::Zeroize;
+
+/// The snapshot read buffer: zeroed `u64` words (the 8-aligned layout `snapshot.read` writes
+/// into), reserved once at their final size and wiped before they are freed. It hands out only a
+/// slice, so it never grows.
+pub(crate) struct Words(Vec<u64>);
+
+impl std::ops::Deref for Words {
+    type Target = [u64];
+    fn deref(&self) -> &[u64] {
+        &self.0
+    }
 }
 
-/// An empty wiping text that holds nothing.
-pub(crate) fn empty() -> Zeroizing<String> {
-    Zeroizing::new(String::new())
+impl std::ops::DerefMut for Words {
+    fn deref_mut(&mut self) -> &mut [u64] {
+        &mut self.0
+    }
+}
+
+impl Drop for Words {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
 }
 
 /// A wiping word buffer of at least `bytes` bytes (zeroed, 8-aligned), or `None` when the
-/// reservation fails.
-pub(crate) fn words(bytes: usize) -> Option<Zeroizing<Vec<u64>>> {
+/// reservation fails. The one reservation is exact and the zero fill stays within it, so no block
+/// is ever released unwiped.
+pub(crate) fn words(bytes: usize) -> Option<Words> {
     let words = bytes.div_ceil(std::mem::size_of::<u64>());
-    let mut buffer = Vec::new();
-    buffer.try_reserve_exact(words).ok()?;
-    buffer.resize(words, 0);
-    Some(Zeroizing::new(buffer))
+    let mut buffer = Words(Vec::new());
+    buffer.0.try_reserve_exact(words).ok()?;
+    buffer.0.resize(words, 0);
+    Some(buffer)
+}
+
+/// `bytes` read lossily as UTF-8 into a text sized for the worst case up front (an invalid
+/// sequence of one or more bytes becomes one 3-byte U+FFFD), so the copy never grows and so never
+/// frees an unwiped prefix of it; `None` when that size overflows. The text is handed to the view
+/// that wipes it ([`cow`]).
+pub(crate) fn lossy(bytes: &[u8]) -> Option<String> {
+    let mut out = SecureString::with_capacity(bytes.len().checked_mul(3)?);
+    for chunk in bytes.utf8_chunks() {
+        out.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            out.push(char::REPLACEMENT_CHARACTER);
+        }
+    }
+    Some(out.into_string())
 }
 
 /// Wipe a text a view copied; a borrowed text stays its owner's to wipe.
