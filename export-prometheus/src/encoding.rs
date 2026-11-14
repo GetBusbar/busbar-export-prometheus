@@ -2,7 +2,9 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! Prometheus owns metric identifier normalization and text escaping.
+#[cfg(test)]
 use busbar_contract::abi::sdk::{MetricFamily, MetricSample};
+#[cfg(test)]
 use zeroize::Zeroize;
 
 pub(super) fn sanitized(s: &str, colon: bool) -> String {
@@ -31,8 +33,11 @@ pub(super) fn escaped(s: &str, quotes: bool) -> String {
     std::mem::take(&mut *out)
 }
 
+/// The reference renderer's encoded copies (tests only), wiped on drop.
+#[cfg(test)]
 pub(super) struct Encoded(pub(super) Vec<MetricFamily>);
 
+#[cfg(test)]
 impl Drop for Encoded {
     fn drop(&mut self) {
         for family in &mut self.0 {
@@ -48,6 +53,7 @@ impl Drop for Encoded {
     }
 }
 
+#[cfg(test)]
 pub(super) fn encode(families: &[MetricFamily], names: bool) -> Encoded {
     let name = |s: &str, colon| {
         if names {
