@@ -350,7 +350,8 @@ impl SafeSlot for Deliver {
 /// A kind op called on a slot with no opened instance.
 pub const NO_INSTANCE: &str = "no opened prometheus instance";
 /// `check` at a phase this sink does not know.
-pub const UNKNOWN_PHASE: &str = "not a check phase this sink knows (limits, instances or recorder)";
+pub(crate) const UNKNOWN_PHASE: &str =
+    "not a check phase this sink knows (limits, instances or recorder)";
 const NOT_A_ROUTE: &str = "not a route this sink serves (only GET /metrics and /metrics/hooks)";
 const NO_SERVICES: &str =
     "the host offers this sink no services: the exposition cannot read the snapshot";
