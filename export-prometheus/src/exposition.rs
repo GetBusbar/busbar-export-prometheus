@@ -35,11 +35,26 @@ struct Sample<'a> {
 
 /// A snapshot viewed for rendering, every identifier normalized (when `names`) and every label
 /// value and help text escaped as the exposition spells them.
+///
+/// The orders both expositions render in are kept as the snapshot is filled, each entry placed
+/// where it belongs as it arrives (after every equal one, so equal entries keep the order
+/// handed), never sorted when rendering: the families in each exposition's order, and each
+/// family's samples in the order of their series.
 pub(crate) struct Snapshot<'a> {
     names: bool,
     families: Vec<Family<'a>>,
     samples: Vec<Sample<'a>>,
     labels: Vec<(Cow<'a, str>, Cow<'a, str>)>,
+    /// The families in the host exposition's order ([`whole`]): by kind, name, then kind word.
+    by_kind: Vec<usize>,
+    /// The families in the hook exposition's order ([`hooks`]): by name.
+    by_name: Vec<usize>,
+    /// Laid out like `samples`: over each family's range, that family's samples by series.
+    series: Vec<usize>,
+    /// How many samples are placed in `series`: a sample is placed when its value is set (its
+    /// labels, its series, are then complete), or at the latest when the next sample or family
+    /// opens.
+    placed: usize,
 }
 
 /// Wipe a text this view copied; a borrowed text stays its owner's to wipe.
@@ -120,13 +135,36 @@ impl<'a> Snapshot<'a> {
             families: Vec::with_capacity(families),
             samples: Vec::with_capacity(samples),
             labels: Vec::with_capacity(labels),
+            by_kind: Vec::with_capacity(families),
+            by_name: Vec::with_capacity(families),
+            series: Vec::with_capacity(samples),
+            placed: 0,
         }
     }
 
     /// Open the next family; the samples added after it are its own.
     pub(crate) fn family(&mut self, raw: Cow<'a, str>, kind: &'a str, help: Option<Cow<'a, str>>) {
+        self.place();
         let at = self.samples.len();
         let name = name(raw, self.names, true);
+        let index = self.families.len();
+        // After every family that orders before it or equal to it: equal families keep the order
+        // handed.
+        let fams = &self.families;
+        let rank = kind_rank(kind);
+        let kind_at = self.by_kind.partition_point(|&f| {
+            let f = &fams[f];
+            kind_rank(f.kind)
+                .cmp(&rank)
+                .then_with(|| f.name.as_ref().cmp(name.as_ref()))
+                .then_with(|| f.kind.cmp(kind))
+                != Ordering::Greater
+        });
+        let name_at = self
+            .by_name
+            .partition_point(|&f| fams[f].name.as_ref() <= name.as_ref());
+        self.by_kind.insert(kind_at, index);
+        self.by_name.insert(name_at, index);
         self.families.push(Family {
             name,
             kind,
@@ -135,8 +173,45 @@ impl<'a> Snapshot<'a> {
         });
     }
 
+    /// How samples `a` and `b` of a family of `kind` order by their series: their labels, the one
+    /// the kind sets aside ([`aside`]) left out.
+    fn series_cmp(&self, a: usize, b: usize, kind: &str) -> Ordering {
+        let aside = aside(kind);
+        let series = |s: usize| {
+            self.labels_of(&self.samples[s])
+                .iter()
+                .filter(move |(k, _)| Some(k.as_ref()) != aside)
+                .map(|(k, v)| (k.as_ref(), v.as_ref()))
+        };
+        series(a).cmp(series(b))
+    }
+
+    /// Place every sample not yet placed among its family's samples, after every one whose series
+    /// orders before it or equal to it: equal series keep the order handed.
+    fn place(&mut self) {
+        while self.placed < self.samples.len() {
+            let s = self.placed;
+            let at = match self.families.last() {
+                Some(f) if f.samples.contains(&s) => {
+                    let start = f.samples.start;
+                    start
+                        + self.series[start..s].partition_point(|&o| {
+                            self.series_cmp(o, s, f.kind) != Ordering::Greater
+                        })
+                }
+                // A sample before any family is no family's: it keeps its place, and is never
+                // rendered.
+                _ => s,
+            };
+            self.series.push(s);
+            self.series[at..].rotate_right(1);
+            self.placed += 1;
+        }
+    }
+
     /// Open the next sample of the last family (its value is set by [`Self::value`]).
     pub(crate) fn sample(&mut self, raw: Cow<'a, str>) {
+        self.place();
         let at = self.labels.len();
         let name = name(raw, self.names, true);
         self.samples.push(Sample {
@@ -159,12 +234,14 @@ impl<'a> Snapshot<'a> {
         }
     }
 
-    /// The last sample's value, as written.
+    /// The last sample's value, as written; its labels are then complete, and it is placed among
+    /// its family's samples by its series.
     pub(crate) fn value(&mut self, value: Cow<'a, str>) {
         if let Some(s) = self.samples.last_mut() {
             let mut old = std::mem::replace(&mut s.value, value);
             wipe(&mut old);
         }
+        self.place();
     }
 
     fn labels_of(&self, s: &Sample<'a>) -> &[(Cow<'a, str>, Cow<'a, str>)] {
@@ -228,29 +305,37 @@ fn kind_rank(kind: &str) -> u8 {
     }
 }
 
+/// The label a family's kind sets aside from its series: a histogram's `le`, a summary's
+/// `quantile`. Other kinds (and a user's own `quantile` on a histogram, `le` on a summary) key
+/// on the full label set.
+fn aside(kind: &str) -> Option<&'static str> {
+    match kind {
+        "histogram" => Some("le"),
+        "summary" => Some("quantile"),
+        _ => None,
+    }
+}
+
 /// The host exposition's order: families grouped by KIND — every counter, then every gauge,
 /// then every histogram/summary (a distribution), then any other — and by name within a kind's
 /// group; families that share a wire name and kind (normalization can give distinct raw names
 /// the same wire name) write ONE header (the first with a help, else the first) over all their
 /// samples; and each block's series by their labels (a histogram's `le`, a summary's
 /// `quantile` set aside), duplicates and equal series kept in the order handed.
+///
+/// Both orders were kept as the snapshot filled ([`Snapshot`]): the families are read in it, and
+/// a block's families' samples, each family's already in series order, are merged.
 pub(crate) fn whole<'s, 'a>(snapshot: &'s Snapshot<'a>) -> Plan<'s, 'a> {
+    debug_assert_eq!(
+        snapshot.placed,
+        snapshot.samples.len(),
+        "every sample placed"
+    );
     let families = &snapshot.families;
-    let mut ranked: Vec<usize> = Vec::with_capacity(families.len());
-    ranked.extend(0..families.len());
-    // Unstable over distinct indices with the index as the last key: the order a stable sort gives.
-    ranked.sort_unstable_by(|&ia, &ib| {
-        let (a, b) = (&families[ia], &families[ib]);
-        kind_rank(a.kind)
-            .cmp(&kind_rank(b.kind))
-            .then_with(|| a.name.cmp(&b.name))
-            .then_with(|| a.kind.cmp(b.kind))
-            .then(ia.cmp(&ib))
-    });
+    let ranked = &snapshot.by_kind;
     let mut blocks = Vec::with_capacity(ranked.len());
     let mut order = Vec::with_capacity(snapshot.samples.len());
-    let mut keys: Vec<(&'s str, &'s str)> = Vec::new();
-    let mut series: Vec<(Range<usize>, usize)> = Vec::new();
+    let mut merged: Vec<usize> = Vec::new();
     let mut start = 0;
     while start < ranked.len() {
         let first = &families[ranked[start]];
@@ -269,51 +354,29 @@ pub(crate) fn whole<'s, 'a>(snapshot: &'s Snapshot<'a>) -> Plan<'s, 'a> {
             .unwrap_or(group[0]);
         let from = order.len();
         for &f in group {
-            order.extend(families[f].samples.clone());
-        }
-        // Only the kind that owns a label sets it aside: other kinds (and a user's own `quantile`
-        // on a histogram, `le` on a summary) key on the full label set.
-        let aside = match first.kind {
-            "histogram" => Some("le"),
-            "summary" => Some("quantile"),
-            _ => None,
-        };
-        if order.len() - from > 1 {
-            // Each sample's series key, gathered once into one reused arena, so the sort compares
-            // plain slices rather than re-filtering both label lists on every comparison.
-            keys.clear();
-            series.clear();
-            series.reserve(order.len() - from);
-            keys.reserve(
-                order[from..]
-                    .iter()
-                    .map(|&s| snapshot.samples[s].labels.len())
-                    .sum(),
-            );
-            for &s in &order[from..] {
-                let at = keys.len();
-                keys.extend(
-                    snapshot
-                        .labels_of(&snapshot.samples[s])
-                        .iter()
-                        .filter(|(k, _)| Some(k.as_ref()) != aside)
-                        .map(|(k, v)| (k.as_ref(), v.as_ref())),
-                );
-                series.push((at..keys.len(), s));
+            let run = &snapshot.series[families[f].samples.clone()];
+            if order.len() == from {
+                order.extend_from_slice(run);
+                continue;
             }
-            let cmp = |a: &(Range<usize>, usize), b: &(Range<usize>, usize)| {
-                keys[a.0.clone()].cmp(&keys[b.0.clone()])
-            };
-            if !series.is_sorted_by(|a, b| cmp(a, b) != Ordering::Greater) {
-                // Stable: equal series keep the order handed, as a map of series to samples did. The
-                // block's sample indices ascend in the order handed (its families in index order, each
-                // family's samples one ascending range), so the index as the last key makes the
-                // unstable sort give exactly that order.
-                series.sort_unstable_by(|a, b| cmp(a, b).then(a.1.cmp(&b.1)));
-                for (slot, (_, s)) in order[from..].iter_mut().zip(&series) {
-                    *slot = *s;
+            // The group's families are in the order handed, so every sample already merged was
+            // handed before this family's: on an equal series it goes first.
+            merged.clear();
+            merged.reserve(order.len() - from + run.len());
+            let (mut i, mut j) = (from, 0);
+            while i < order.len() && j < run.len() {
+                if snapshot.series_cmp(run[j], order[i], first.kind) == Ordering::Less {
+                    merged.push(run[j]);
+                    j += 1;
+                } else {
+                    merged.push(order[i]);
+                    i += 1;
                 }
             }
+            merged.extend_from_slice(&order[i..]);
+            merged.extend_from_slice(&run[j..]);
+            order.truncate(from);
+            order.extend_from_slice(&merged);
         }
         blocks.push(Block {
             header,
@@ -333,14 +396,10 @@ pub(crate) fn whole<'s, 'a>(snapshot: &'s Snapshot<'a>) -> Plan<'s, 'a> {
 /// blank line between families.
 pub(crate) fn hooks<'s, 'a>(snapshot: &'s Snapshot<'a>) -> Plan<'s, 'a> {
     let families = &snapshot.families;
-    let mut ranked: Vec<usize> = Vec::with_capacity(families.len());
-    ranked.extend(0..families.len());
-    // Unstable over distinct indices with the index as the last key: the order a stable sort gives.
-    ranked.sort_unstable_by(|&a, &b| families[a].name.cmp(&families[b].name).then(a.cmp(&b)));
     let mut order = Vec::with_capacity(snapshot.samples.len());
     order.extend(0..snapshot.samples.len());
-    let mut blocks = Vec::with_capacity(ranked.len());
-    blocks.extend(ranked.into_iter().map(|f| Block {
+    let mut blocks = Vec::with_capacity(snapshot.by_name.len());
+    blocks.extend(snapshot.by_name.iter().map(|&f| Block {
         header: f,
         samples: families[f].samples.clone(),
     }));
