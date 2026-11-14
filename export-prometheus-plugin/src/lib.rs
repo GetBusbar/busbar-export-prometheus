@@ -5,14 +5,11 @@
 //! the sink carries (`kind: export`, alias `prometheus`): the logic crate re-exported whole, and its
 //! door exported as this image's ONE symbol, `busbar_plugin_door` (`export_door!`).
 
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 pub use busbar_export_prometheus::{door, ALIAS, DECLARES, MACRO_DOOR, NAME};
 
 /// The exported door, behind `dropped-in` (the cdylib build only): the macro's `#[unsafe(no_mangle)]` symbol is
 /// the one exemption.
 #[cfg(feature = "dropped-in")]
-#[allow(unsafe_code)]
-mod exported {
-    busbar_contract::export_door!(busbar_export_prometheus::door);
-}
+busbar_contract::export_door!(busbar_export_prometheus::door);
