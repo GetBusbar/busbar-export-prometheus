@@ -14,7 +14,8 @@ pub(super) fn sanitized(s: &str, colon: bool) -> String {
 
     let mut out = zeroize::Zeroizing::new(String::with_capacity(s.len()));
     for (i, c) in s.chars().enumerate() {
-        out.push(if ok(i, c) { c } else { '_' });
+        let c = if ok(i, c) { c } else { '_' };
+        busbar_contract::secure::append_str(&mut out, c.encode_utf8(&mut [0; 4]));
     }
     std::mem::take(&mut *out)
 }
@@ -24,10 +25,10 @@ pub(super) fn escaped(s: &str, quotes: bool) -> String {
     let mut out = zeroize::Zeroizing::new(String::with_capacity(capacity));
     for c in s.chars() {
         match c {
-            '\n' => out.push_str("\\n"),
-            '"' if quotes => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c => out.push(c),
+            '\n' => busbar_contract::secure::append_str(&mut out, "\\n"),
+            '"' if quotes => busbar_contract::secure::append_str(&mut out, "\\\""),
+            '\\' => busbar_contract::secure::append_str(&mut out, "\\\\"),
+            c => busbar_contract::secure::append_str(&mut out, c.encode_utf8(&mut [0; 4])),
         }
     }
     std::mem::take(&mut *out)
