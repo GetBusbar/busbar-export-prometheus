@@ -41,3 +41,8 @@ workspace = true
 [package.metadata.busbar.test-sources]
 root = "tests/root/mod.rs"
 common = "tests/common/mod.rs"
+
+# The exposition hot paths through the real door (`serve`, `scrape`): CPU and allocations per call.
+[[bench]]
+name = "expose"
+harness = false
