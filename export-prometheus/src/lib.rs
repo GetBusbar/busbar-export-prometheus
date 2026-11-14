@@ -42,6 +42,7 @@ mod encoding;
 #[cfg(test)]
 mod encoding_tests;
 // busbar:request-path
+mod custody;
 #[cfg_attr(
     not(test),
     deny(

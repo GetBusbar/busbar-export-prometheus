@@ -14,8 +14,6 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::ops::Range;
 
-use zeroize::Zeroize;
-
 use crate::encoding::{escaped, sanitized};
 
 /// One family, viewed: its wire name and help, its kind word, its samples' range.
@@ -59,9 +57,7 @@ pub(crate) struct Snapshot<'a> {
 
 /// Wipe a text this view copied; a borrowed text stays its owner's to wipe.
 fn wipe(text: &mut Cow<'_, str>) {
-    if let Cow::Owned(s) = text {
-        s.zeroize();
-    }
+    crate::custody::cow(text);
 }
 
 impl Drop for Snapshot<'_> {

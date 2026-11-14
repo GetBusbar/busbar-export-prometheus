@@ -12,7 +12,7 @@ pub(super) fn sanitized(s: &str, colon: bool) -> String {
         c.is_ascii_alphabetic() || c == '_' || (colon && c == ':') || (i > 0 && c.is_ascii_digit())
     };
 
-    let mut out = zeroize::Zeroizing::new(String::with_capacity(s.len()));
+    let mut out = crate::custody::text(s.len());
     for (i, c) in s.chars().enumerate() {
         let c = if ok(i, c) { c } else { '_' };
         busbar_contract::secure::append_str(&mut out, c.encode_utf8(&mut [0; 4]));
@@ -22,7 +22,7 @@ pub(super) fn sanitized(s: &str, colon: bool) -> String {
 
 pub(super) fn escaped(s: &str, quotes: bool) -> String {
     let capacity = s.len().checked_mul(2).expect("metric escape size overflow");
-    let mut out = zeroize::Zeroizing::new(String::with_capacity(capacity));
+    let mut out = crate::custody::text(capacity);
     for c in s.chars() {
         match c {
             '\n' => busbar_contract::secure::append_str(&mut out, "\\n"),

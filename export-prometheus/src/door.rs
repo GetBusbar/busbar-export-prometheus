@@ -7,7 +7,6 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
-use zeroize::{Zeroize, Zeroizing};
 
 use busbar_contract::abi::export::{
     cancel, CheckIn, CheckOut, DeliverIn, ExportStream, Route, ScrapeIn, ScrapeOut, ScrapeSample,
@@ -117,14 +116,8 @@ impl From<ServiceError> for ReadError {
     }
 }
 
-fn read_buffer(bytes: usize) -> Result<Zeroizing<Vec<u64>>, ReadError> {
-    let words = bytes.div_ceil(std::mem::size_of::<u64>());
-    let mut buffer = Vec::new();
-    buffer
-        .try_reserve_exact(words)
-        .map_err(|_| ReadError::NoMemory)?;
-    buffer.resize(words, 0);
-    Ok(Zeroizing::new(buffer))
+fn read_buffer(bytes: usize) -> Result<impl std::ops::DerefMut<Target = [u64]>, ReadError> {
+    crate::custody::words(bytes).ok_or(ReadError::NoMemory)
 }
 
 /// The SDK's decoded snapshot families: every text in them is wiped on every terminal path and
@@ -133,16 +126,7 @@ struct Decoded(Vec<busbar_contract::export_calls::Family>);
 
 impl Drop for Decoded {
     fn drop(&mut self) {
-        for f in &mut self.0 {
-            f.name.zeroize();
-            f.help.zeroize();
-            f.unit.zeroize();
-            for s in &mut f.samples {
-                s.name.zeroize();
-                s.labels.zeroize();
-                s.value.zeroize();
-            }
-        }
+        crate::custody::families(&mut self.0);
     }
 }
 
@@ -270,9 +254,8 @@ fn families(input: Lent<'_, ScrapeIn>, names: bool) -> Option<Snapshot<'_>> {
             for l in s.labels().iter() {
                 let key = text(l.field(|l| &l.key))?;
                 let Some(value) = text(l.field(|l| &l.value)) else {
-                    if let Cow::Owned(mut key) = key {
-                        key.zeroize();
-                    }
+                    let mut key = key;
+                    crate::custody::cow(&mut key);
                     return None;
                 };
                 out.label(key, value);
@@ -473,7 +456,7 @@ impl SafeSlot for Serve {
                 }
                 (200u16, headers, crate::render_exact(&plan, len))
             }
-            Ok(None) => (503u16, NOT_READY_HEADERS, Zeroizing::new(String::new())),
+            Ok(None) => (503u16, NOT_READY_HEADERS, crate::custody::empty()),
             Err(e) => {
                 let cause = match e {
                     ReadError::NoMemory => READ_NO_MEMORY,
