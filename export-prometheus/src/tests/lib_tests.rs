@@ -14,7 +14,7 @@ use super::*;
 fn render_exposition(families: &[MetricFamily]) -> String {
     let mut out = String::new();
     for f in families {
-        write_family(&mut out, f, f.samples.iter(), true, Mode::RAW);
+        write_family(&mut out, f, f.samples.iter(), true);
     }
     out
 }
@@ -36,12 +36,7 @@ fn private_renderings_reserve_the_whole_exposition_before_copying_labels() {
         }],
     }];
     for hooks in [false, true] {
-        let reserved = render_buffer(
-            &families,
-            if hooks { Mode::HOOKS } else { Mode::HOST },
-            !hooks,
-        )
-        .capacity();
+        let reserved = render_buffer(&families, !hooks).capacity();
         let rendered = if hooks {
             render_hooks_owned(&families)
         } else {

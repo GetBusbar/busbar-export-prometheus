@@ -5,13 +5,11 @@
 //! the sink carries (`kind: export`, alias `prometheus`): the logic crate re-exported whole, and its
 //! door exported as this image's ONE symbol, `busbar_plugin_door` (`export_door!`).
 
-// The cdylib build alone carries the one `#[unsafe(no_mangle)]` symbol the export macro emits, so
-// unsafe is denied everywhere else and permitted only where that feature is on.
-#![cfg_attr(not(feature = "dropped-in"), deny(unsafe_code))]
+#![deny(unsafe_code)]
 
 pub use busbar_export_prometheus::{door, ALIAS, DECLARES, MACRO_DOOR, NAME};
 
-/// The exported door, behind `dropped-in` (the cdylib build only).
+/// The exported door, behind `dropped-in` (the cdylib build only): the macro's `#[unsafe(no_mangle)]` symbol.
 // busbar:request-path
 #[cfg_attr(
     not(test),

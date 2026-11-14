@@ -7,7 +7,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use busbar_contract::abi::export::{
     cancel, CheckIn, CheckOut, DeliverIn, ExportStream, Route, ScrapeIn, ScrapeOut, ScrapeSample,
@@ -24,8 +24,10 @@ use busbar_contract::abi::sdk::door::{abi_str, alias, statement};
 use busbar_contract::abi::sdk::export::{instance_names, tail, Quiet};
 use busbar_contract::abi::sdk::life::{Held, Life, Refreshed, Refusal};
 use busbar_contract::abi::sdk::{Instance, Lent, Out, Safe, SafeSlot, ServiceError, Services};
+use std::borrow::Cow;
 
-use crate::encoding::{FamilySrc, SampleSrc, Text};
+use crate::exposition::{self, Snapshot};
+
 use crate::{ALIAS, NAME};
 
 /// The one stream the sink carries.
@@ -117,12 +119,31 @@ impl From<ServiceError> for ReadError {
 
 fn read_buffer(bytes: usize) -> Result<Zeroizing<Vec<u64>>, ReadError> {
     let words = bytes.div_ceil(std::mem::size_of::<u64>());
-    let mut buffer = Zeroizing::new(Vec::new());
+    let mut buffer = Vec::new();
     buffer
         .try_reserve_exact(words)
         .map_err(|_| ReadError::NoMemory)?;
     buffer.resize(words, 0);
-    Ok(buffer)
+    Ok(Zeroizing::new(buffer))
+}
+
+/// The SDK's decoded snapshot families: every text in them is wiped on every terminal path and
+/// unwind (the `unit`, which the exposition omits, included).
+struct Decoded(Vec<busbar_contract::export_calls::Family>);
+
+impl Drop for Decoded {
+    fn drop(&mut self) {
+        for f in &mut self.0 {
+            f.name.zeroize();
+            f.help.zeroize();
+            f.unit.zeroize();
+            for s in &mut f.samples {
+                s.name.zeroize();
+                s.labels.zeroize();
+                s.value.zeroize();
+            }
+        }
+    }
 }
 
 /// One opened instance: a scratch-buffer hint per snapshot scope, derived from that scope's last
@@ -149,7 +170,7 @@ impl Prometheus {
         services: &Services<busbar_contract::plugin::markers::ExportKind>,
         handle: CompletionHandle,
         scope: u32,
-    ) -> Poll<Result<Option<Vec<busbar_contract::export_calls::Family>>, ReadError>> {
+    ) -> Poll<Result<Option<Decoded>, ReadError>> {
         let hint = &self.read_hints[hint_slot(scope)];
         let mut buf = read_buffer(hint.load(Ordering::Relaxed))?;
         let read = match services.snapshot_read_with_used(handle, scope, &mut buf) {
@@ -170,7 +191,7 @@ impl Prometheus {
             let next = used.saturating_add(used / 4);
             hint.store(next.max(FIRST_READ), Ordering::Relaxed);
         }
-        Poll::Ready(Ok(read?.map(|(f, _used)| f)))
+        Poll::Ready(Ok(read?.map(|(f, _used)| Decoded(f))))
     }
 }
 
@@ -205,105 +226,58 @@ impl Life for Prometheus {
 }
 
 /// The text `s` names, through the SDK's safe lend; `None` when it is absent (a NULL string).
-/// Valid UTF-8 is lent as it is. Bytes that are not UTF-8 read lossily into a buffer sized for
-/// the worst case up front (an invalid sequence of one or more bytes becomes one 3-byte U+FFFD),
-/// so the copy never reallocates and so never frees an unwiped prefix of it.
-fn text(s: Lent<'_, AbiStr>) -> Option<Text<'_>> {
+/// UTF-8 text is BORROWED from the host's lend. Bytes that are not UTF-8 read lossily into a
+/// buffer sized for the worst case up front (an invalid sequence of one or more bytes becomes one
+/// 3-byte U+FFFD), so the copy never reallocates and so never frees an unwiped prefix of it.
+fn text(s: Lent<'_, AbiStr>) -> Option<Cow<'_, str>> {
     if s.is_absent() {
         return None;
     }
     let bytes = s.bytes();
     if let Ok(t) = std::str::from_utf8(bytes) {
-        return Some(Text::Borrowed(t));
+        return Some(Cow::Borrowed(t));
     }
-    let mut out = Zeroizing::new(String::with_capacity(bytes.len().checked_mul(3)?));
+    let mut out = String::with_capacity(bytes.len().checked_mul(3)?);
     for chunk in bytes.utf8_chunks() {
         out.push_str(chunk.valid());
         if !chunk.invalid().is_empty() {
             out.push(char::REPLACEMENT_CHARACTER);
         }
     }
-    Some(Text::Owned(out))
+    Some(Cow::Owned(out))
 }
 
-/// One sample of the lent snapshot: the host's text as it lent it, or the wiped lossy rewrite.
-struct LentSample<'a> {
-    name: Text<'a>,
-    labels: Vec<(Text<'a>, Text<'a>)>,
-    value: Text<'a>,
-}
-
-impl SampleSrc for LentSample<'_> {
-    fn name(&self) -> &str {
-        &self.name
+/// The snapshot `input` lends, in the order the host gave it, viewed in place through the SDK's
+/// accessors (identifiers normalized when `names`); `None` when a family name, sample name, label
+/// or sample value is absent. Every copy joins the returned view as soon as it exists, so an early
+/// `None` wipes what was already copied.
+fn families(input: Lent<'_, ScrapeIn>, names: bool) -> Option<Snapshot<'_>> {
+    // Sized from the lists as lent (a NULL list is empty whatever its stated length).
+    let (mut samples, mut labels) = (0usize, 0usize);
+    for f in input.families().iter() {
+        samples = samples.saturating_add(f.samples().len());
+        for s in f.samples().iter() {
+            labels = labels.saturating_add(s.labels().len());
+        }
     }
-    fn value(&self) -> &str {
-        &self.value
-    }
-    fn label_count(&self) -> usize {
-        self.labels.len()
-    }
-    fn labels(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
-        self.labels.iter().map(|(k, v)| (&**k, &**v))
-    }
-}
-
-/// One family of the lent snapshot.
-struct LentFamily<'a> {
-    name: Text<'a>,
-    kind: &'static str,
-    help: Option<Text<'a>>,
-    samples: Vec<LentSample<'a>>,
-}
-
-impl<'a> FamilySrc for LentFamily<'a> {
-    type Sample = LentSample<'a>;
-    fn name(&self) -> &str {
-        &self.name
-    }
-    fn kind(&self) -> &str {
-        self.kind
-    }
-    fn help(&self) -> Option<&str> {
-        self.help.as_deref()
-    }
-    fn samples(&self) -> &[Self::Sample] {
-        &self.samples
-    }
-}
-
-/// The snapshot a scrape lends, in the order the host gave it.
-struct Snapshot<'a>(Vec<LentFamily<'a>>);
-
-/// The snapshot `input` lends, in the order the host gave it, read through the SDK's accessors;
-/// `None` when a family name, sample name, label or sample value is absent. Host text is lent
-/// as it is; only a lossy rewrite is copied, and it joins the returned owner as soon as it exists,
-/// so an early `None` wipes what was already copied.
-fn families(input: Lent<'_, ScrapeIn>) -> Option<Snapshot<'_>> {
-    let mut out = Snapshot(Vec::with_capacity(input.families().iter().len()));
+    let mut out = Snapshot::with_capacity(names, input.families().len(), samples, labels);
     for f in input.families().iter() {
         let name = text(f.field(|f| &f.name))?;
-        out.0.push(LentFamily {
-            name,
-            kind: busbar_contract::export_calls::type_word(f.kind).unwrap_or("untyped"),
-            help: text(f.field(|f| &f.help)),
-            samples: Vec::with_capacity(f.samples().iter().len()),
-        });
-        let family = out.0.last_mut()?;
+        let kind = busbar_contract::export_calls::type_word(f.kind).unwrap_or("untyped");
+        out.family(name, kind, text(f.field(|f| &f.help)));
         for s in f.samples().iter() {
-            let name = text(s.field(|s| &s.name))?;
-            family.samples.push(LentSample {
-                name,
-                labels: Vec::with_capacity(s.labels().iter().len()),
-                value: Text::Borrowed(""),
-            });
-            let sample = family.samples.last_mut()?;
+            out.sample(text(s.field(|s| &s.name))?);
             for l in s.labels().iter() {
                 let key = text(l.field(|l| &l.key))?;
-                let value = text(l.field(|l| &l.value))?;
-                sample.labels.push((key, value));
+                let Some(value) = text(l.field(|l| &l.value)) else {
+                    if let Cow::Owned(mut key) = key {
+                        key.zeroize();
+                    }
+                    return None;
+                };
+                out.label(key, value);
             }
-            sample.value = text(s.field(|s| &s.value))?;
+            out.value(text(s.field(|s| &s.value))?);
         }
     }
     Some(out)
@@ -311,6 +285,7 @@ fn families(input: Lent<'_, ScrapeIn>) -> Option<Snapshot<'_>> {
 
 /// `scrape`: the snapshot rendered into the host's buffer. A rendering past the export answer
 /// limit, or a snapshot missing a required text, is FAILED with words, never answered short.
+/// The rendering is sized first, then written once, straight into the host's buffer.
 pub struct Scrape;
 
 impl SafeSlot for Scrape {
@@ -323,24 +298,27 @@ impl SafeSlot for Scrape {
         input: Lent<'_, ScrapeIn>,
         mut out: Out<'_, ScrapeOut>,
     ) -> Outcome {
-        let Some(snapshot) = families(input) else {
+        let hooks = input.head.flags & SCRAPE_FLAG_HOOK_FAMILIES != 0;
+        let Some(snapshot) = families(input, !hooks) else {
             return out.fail(Refusal::failed(SCRAPE_UNNAMED));
         };
-        let body = if input.head.flags & SCRAPE_FLAG_HOOK_FAMILIES != 0 {
-            crate::render_hooks_owned(&snapshot.0)
+        let plan = if hooks {
+            exposition::hooks(&snapshot)
         } else {
-            crate::render_owned(&snapshot.0)
+            exposition::whole(&snapshot)
         };
-        if body.len() as u64 > HARD_MAX_BYTES {
+        let len = plan.len();
+        if len as u64 > HARD_MAX_BYTES {
             return out.fail(Refusal::failed(OVER_LIMIT));
         }
         let mut buf = input.buf();
 
-        if body.len() > buf.cap() {
-            out.set(|o| &o.needed, body.len());
+        if len > buf.cap() {
+            out.set(|o| &o.needed, len);
             return Outcome::Failed;
         }
-        buf.extend(body.as_bytes());
+        plan.write(&mut buf);
+        debug_assert_eq!(buf.asked(), len);
         out.set(|o| &o.written, buf.written());
         Outcome::Ready
     }
@@ -419,11 +397,10 @@ impl SafeSlot for Check {
         }
         let lines = crate::check_limits(&instance_names(input));
         if !lines.is_empty() {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "config: the limits findings are a once-per-config-check blob, not a request-path op"
-            )]
-            let json = serde_json::to_vec(&lines).unwrap_or_default();
+            let mut json = Vec::new();
+            if serde_json::to_writer(&mut json, &lines).is_err() {
+                json.clear();
+            }
             out.lease(|o| &o.findings, h.leases(), json, BLOB_JSON);
         }
         Outcome::Ready
@@ -448,7 +425,7 @@ const NOT_READY_HEADERS: &[AbiStr] = &[abi_str("retry-after"), abi_str("1")];
 type Exposition = (
     u32,
     &'static [AbiStr],
-    fn(&[busbar_contract::export_calls::Family]) -> Zeroizing<String>,
+    for<'s, 'a> fn(&'s Snapshot<'a>) -> exposition::Plan<'s, 'a>,
 );
 
 /// `serve`: the sink's own two routes, over the host snapshot service.
@@ -468,16 +445,8 @@ impl SafeSlot for Serve {
             return out.fail(Refusal::refused(NO_INSTANCE));
         };
         let (scope, headers, render): Exposition = match input.field(|i| &i.path).as_str() {
-            Ok(METRICS) => (
-                SNAPSHOT_SCOPE_WHOLE,
-                METRICS_HEADERS,
-                crate::render_owned::<busbar_contract::export_calls::Family>,
-            ),
-            Ok(METRICS_HOOKS) => (
-                SNAPSHOT_SCOPE_HOOKS,
-                HOOKS_HEADERS,
-                crate::render_hooks_owned::<busbar_contract::export_calls::Family>,
-            ),
+            Ok(METRICS) => (SNAPSHOT_SCOPE_WHOLE, METRICS_HEADERS, exposition::whole),
+            Ok(METRICS_HOOKS) => (SNAPSHOT_SCOPE_HOOKS, HOOKS_HEADERS, exposition::hooks),
             _ => return out.fail(Refusal::refused(NOT_A_ROUTE)),
         };
         let Some(services) = h.host().and_then(|host| host.services()) else {
@@ -493,7 +462,16 @@ impl SafeSlot for Serve {
             return Outcome::Pending;
         };
         let (status, headers, body) = match read {
-            Ok(Some(families)) => (200u16, headers, render(&families)),
+            Ok(Some(families)) => {
+                // The host exposition normalizes identifiers; the hook exposition keeps them.
+                let snapshot = crate::view(&families.0, scope == SNAPSHOT_SCOPE_WHOLE);
+                let plan = render(&snapshot);
+                let len = plan.len();
+                if len as u64 > HARD_MAX_BYTES {
+                    return out.fail(Refusal::failed(OVER_LIMIT));
+                }
+                (200u16, headers, crate::render_exact(&plan, len))
+            }
             Ok(None) => (503u16, NOT_READY_HEADERS, Zeroizing::new(String::new())),
             Err(e) => {
                 let cause = match e {
@@ -512,17 +490,14 @@ impl SafeSlot for Serve {
                 } else {
                     "WHOLE"
                 };
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: the refusal text of a failed snapshot read, off the success path"
-                )]
-                let refusal = Refusal::failed(format!("{cause} (scope {scope})"));
-                return out.fail(refusal);
+                let mut refusal = String::with_capacity(cause.len() + scope.len() + 9);
+                refusal.push_str(cause);
+                refusal.push_str(" (scope ");
+                refusal.push_str(scope);
+                refusal.push(')');
+                return out.fail(Refusal::failed(refusal));
             }
         };
-        if body.len() as u64 > HARD_MAX_BYTES {
-            return out.fail(Refusal::failed(OVER_LIMIT));
-        }
         out.set(|o| &o.status_code, status);
 
         out.list(|o| &o.headers_out, |o| &o.headers_out_len, headers);
