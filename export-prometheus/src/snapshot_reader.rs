@@ -122,14 +122,15 @@ fn unescape(value: &str, quotes: bool) -> Result<String, String> {
     let mut chars = value.chars();
     while let Some(c) = chars.next() {
         if c == '\\' {
-            out.push(match chars.next() {
+            let c = match chars.next() {
                 Some('\\') => '\\',
                 Some('n') => '\n',
                 Some('"') if quotes => '"',
                 _ => return Err("invalid exposition escape".into()),
-            });
+            };
+            busbar_contract::secure::append_str(&mut out, c.encode_utf8(&mut [0; 4]));
         } else {
-            out.push(c);
+            busbar_contract::secure::append_str(&mut out, c.encode_utf8(&mut [0; 4]));
         }
     }
     Ok(std::mem::take(&mut *out))
