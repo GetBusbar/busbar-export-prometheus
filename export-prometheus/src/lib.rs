@@ -5,7 +5,39 @@
 
 #![forbid(unsafe_code)]
 
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 pub(crate) mod door;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 mod encoding;
 #[cfg(test)]
 mod encoding_tests;
@@ -18,13 +50,15 @@ mod snapshot_reader_tests;
 
 use busbar_contract::abi::sdk::export::second_instances;
 use busbar_contract::abi::sdk::life::settings_as;
-use busbar_contract::abi::sdk::{MetricFamily, MetricSample};
+#[cfg(test)]
+use busbar_contract::abi::sdk::MetricFamily;
+use encoding::{FamilySrc, Mode, SampleSrc, Text};
 use std::fmt::Write as _;
 use zeroize::Zeroizing;
 
 /// Reserve the complete rendering before copying any private label. String growth must never
 /// release a prior unwiped allocation. All additions are checked before an output owner exists.
-fn render_buffer(families: &[MetricFamily], blank_line: bool) -> Zeroizing<String> {
+fn render_buffer<F: FamilySrc>(families: &[F], mode: Mode, blank_line: bool) -> Zeroizing<String> {
     let mut bytes = 0usize;
     let mut add = |n: usize| {
         bytes = bytes
@@ -32,24 +66,25 @@ fn render_buffer(families: &[MetricFamily], blank_line: bool) -> Zeroizing<Strin
             .expect("metric rendering size overflow")
     };
     for f in families {
+        let name = mode.name_len(f.name());
         add(9);
-        add(f.name.len());
-        add(f.kind.len());
-        if let Some(help) = &f.help {
+        add(name);
+        add(f.kind().len());
+        if let Some(help) = f.help() {
             add(9);
-            add(f.name.len());
-            add(help.len());
+            add(name);
+            add(mode.text_len(help, false));
         }
-        for s in &f.samples {
-            add(s.name.len());
+        for s in f.samples() {
+            add(mode.name_len(s.name()));
             add(2);
-            add(s.value.len());
-            if !s.labels.is_empty() {
+            add(s.value().len());
+            if s.label_count() != 0 {
                 add(2);
-                add(s.labels.len() - 1);
-                for (k, v) in &s.labels {
-                    add(k.len());
-                    add(v.len());
+                add(s.label_count() - 1);
+                for (k, v) in s.labels() {
+                    add(mode.name_len(k));
+                    add(mode.text_len(v, true));
                     add(3);
                 }
             }
@@ -64,30 +99,34 @@ fn render_buffer(families: &[MetricFamily], blank_line: bool) -> Zeroizing<Strin
 /// One family in the Prometheus TEXT exposition format: `# HELP` (when present), `# TYPE`, the
 /// `samples` as handed, and a blank line when `blank_line` (the host exposition closes each family
 /// with one; the hook exposition does not). Every label value and number is written as the snapshot
-/// carries it.
-fn write_family<'a>(
+/// carries it, normalized as `mode` says.
+fn write_family<'a, F: FamilySrc>(
     out: &mut String,
-    f: &MetricFamily,
-    samples: impl Iterator<Item = &'a MetricSample>,
+    f: &F,
+    samples: impl Iterator<Item = &'a F::Sample>,
     blank_line: bool,
-) {
-    if let Some(help) = &f.help {
-        let _ = writeln!(out, "# HELP {} {help}", f.name);
+    mode: Mode,
+) where
+    F::Sample: 'a,
+{
+    let name = mode.name(f.name(), true);
+    if let Some(help) = f.help() {
+        let _ = writeln!(out, "# HELP {name} {}", mode.text(help, false));
     }
-    let _ = writeln!(out, "# TYPE {} {}", f.name, f.kind);
+    let _ = writeln!(out, "# TYPE {name} {}", f.kind());
     for s in samples {
-        out.push_str(&s.name);
-        if !s.labels.is_empty() {
+        out.push_str(&mode.name(s.name(), true));
+        if s.label_count() != 0 {
             out.push('{');
-            for (i, (k, v)) in s.labels.iter().enumerate() {
+            for (i, (k, v)) in s.labels().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
-                let _ = write!(out, "{k}=\"{v}\"");
+                let _ = write!(out, "{}=\"{}\"", mode.name(k, false), mode.text(v, true));
             }
             out.push('}');
         }
-        let _ = writeln!(out, " {}", s.value);
+        let _ = writeln!(out, " {}", s.value());
     }
     if blank_line {
         out.push('\n');
@@ -99,19 +138,18 @@ fn write_family<'a>(
 /// family's samples in the order handed, and NO blank line between families. Every label value and
 /// number is written as the host spelled it.
 #[cfg(test)]
-pub(crate) fn render_hooks(families: &[MetricFamily]) -> String {
+pub(crate) fn render_hooks<F: FamilySrc>(families: &[F]) -> String {
     let mut out = render_hooks_owned(families);
     std::mem::take(&mut *out)
 }
 
-pub(crate) fn render_hooks_owned(families: &[MetricFamily]) -> Zeroizing<String> {
-    let encoded = encoding::encode(families, false);
-    let families = &encoded.0;
-    let mut ordered: Vec<&MetricFamily> = families.iter().collect();
-    ordered.sort_by(|a, b| a.name.cmp(&b.name));
-    let mut out = render_buffer(families, false);
+pub(crate) fn render_hooks_owned<F: FamilySrc>(families: &[F]) -> Zeroizing<String> {
+    let mode = Mode::HOOKS;
+    let mut ordered: Vec<&F> = families.iter().collect();
+    ordered.sort_by(|a, b| mode.name_cmp(a.name(), b.name()));
+    let mut out = render_buffer(families, mode, false);
     for f in ordered {
-        write_family(&mut out, f, f.samples.iter(), false);
+        write_family(&mut out, f, f.samples().iter(), false, mode);
     }
     out
 }
@@ -196,23 +234,22 @@ pub(crate) fn recorder_requirements(
 /// stable order: families by kind (counter, gauge, histogram and summary, then any other) and name,
 /// and each family's series by their labels.
 #[cfg(test)]
-pub(crate) fn render(families: &[MetricFamily]) -> String {
+pub(crate) fn render<F: FamilySrc>(families: &[F]) -> String {
     let mut out = render_owned(families);
     std::mem::take(&mut *out)
 }
 
-pub(crate) fn render_owned(families: &[MetricFamily]) -> Zeroizing<String> {
-    let encoded = encoding::encode(families, true);
-    let families = &encoded.0;
-    let mut out = render_buffer(families, true);
-    let ordered = canonical_order(families);
+pub(crate) fn render_owned<F: FamilySrc>(families: &[F]) -> Zeroizing<String> {
+    let mode = Mode::HOST;
+    let mut out = render_buffer(families, mode, true);
+    let ordered = canonical_order(families, mode);
     let mut start = 0;
     while start < ordered.len() {
         let first = ordered[start];
         let mut end = start + 1;
         while end < ordered.len()
-            && ordered[end].name == first.name
-            && ordered[end].kind == first.kind
+            && mode.name_cmp(ordered[end].name(), first.name()).is_eq()
+            && ordered[end].kind() == first.kind()
         {
             end += 1;
         }
@@ -223,10 +260,16 @@ pub(crate) fn render_owned(families: &[MetricFamily]) -> Zeroizing<String> {
         let header = group
             .iter()
             .copied()
-            .find(|f| f.help.is_some())
+            .find(|f| f.help().is_some())
             .unwrap_or(first);
-        let samples = group.iter().flat_map(|family| &family.samples);
-        write_family(&mut out, header, ordered_series(&first.kind, samples), true);
+        let samples = group.iter().flat_map(|family| family.samples());
+        write_family(
+            &mut out,
+            header,
+            ordered_series(first.kind(), samples, mode),
+            true,
+            mode,
+        );
         start = end;
     }
     out
@@ -245,23 +288,24 @@ fn kind_rank(kind: &str) -> u8 {
 
 /// The snapshot in a STABLE order: families grouped by KIND — every counter, then every gauge,
 /// then every histogram/summary (a distribution) — and by name within a kind's group.
-fn canonical_order(families: &[MetricFamily]) -> Vec<&MetricFamily> {
-    let mut out: Vec<&MetricFamily> = families.iter().collect();
+fn canonical_order<F: FamilySrc>(families: &[F], mode: Mode) -> Vec<&F> {
+    let mut out: Vec<&F> = families.iter().collect();
     out.sort_by(|a, b| {
-        kind_rank(&a.kind)
-            .cmp(&kind_rank(&b.kind))
-            .then_with(|| a.name.cmp(&b.name))
-            .then_with(|| a.kind.cmp(&b.kind))
+        kind_rank(a.kind())
+            .cmp(&kind_rank(b.kind()))
+            .then_with(|| mode.name_cmp(a.name(), b.name()))
+            .then_with(|| a.kind().cmp(b.kind()))
     });
     out
 }
 
 /// Samples from one wire family in stable series order, preserving duplicates.
-fn ordered_series<'a>(
+fn ordered_series<'a, S: SampleSrc + 'a>(
     kind: &str,
-    samples: impl Iterator<Item = &'a MetricSample>,
-) -> impl Iterator<Item = &'a MetricSample> {
-    let mut series: std::collections::BTreeMap<Vec<(&str, &str)>, Vec<&MetricSample>> =
+    samples: impl Iterator<Item = &'a S>,
+    mode: Mode,
+) -> impl Iterator<Item = &'a S> {
+    let mut series: std::collections::BTreeMap<Vec<(Text<'a>, Text<'a>)>, Vec<&'a S>> =
         std::collections::BTreeMap::new();
     // Only the kind that owns a label sets it aside: other kinds (and a user's own `quantile` on a
     // histogram, `le` on a summary) key on the full label set.
@@ -272,10 +316,9 @@ fn ordered_series<'a>(
     };
     for sample in samples {
         let key = sample
-            .labels
-            .iter()
-            .filter(|(k, _)| Some(k.as_str()) != aside)
-            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .labels()
+            .map(|(k, v)| (mode.name(k, false), mode.text(v, true)))
+            .filter(|(k, _)| Some(&**k) != aside)
             .collect();
         series.entry(key).or_default().push(sample);
     }
