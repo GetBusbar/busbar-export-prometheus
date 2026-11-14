@@ -9,7 +9,7 @@
 
 pub use busbar_export_prometheus::{door, ALIAS, DECLARES, MACRO_DOOR, NAME};
 
-/// The exported door, behind `dropped-in` (the cdylib build only): the macro's `#[unsafe(no_mangle)]` symbol is
-/// the one exemption.
+// The exported door, behind `dropped-in` (the cdylib build only): the macro's `#[unsafe(no_mangle)]` symbol is
+// the one exemption.
 #[cfg(feature = "dropped-in")]
 busbar_contract::export_door!(busbar_export_prometheus::door);
