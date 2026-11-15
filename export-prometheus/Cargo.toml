@@ -35,6 +35,8 @@ metrics-exporter-prometheus = { workspace = true }
 jsonschema = { workspace = true }
 # The contract's plugin test harness (fake host, door view, reply copies): dev-only, so no shipped image carries it.
 busbar-contract = { workspace = true, features = ["test-seal"] }
+# The plugin test facade (SDK-SAFE-TEST-HOST): R131's scan over this repository (`tests/abi_scan.rs`).
+busbar-plugin-test = { workspace = true }
 
 [lints]
 workspace = true
