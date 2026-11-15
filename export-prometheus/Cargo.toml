@@ -33,9 +33,12 @@ metrics = { workspace = true }
 metrics-util = { workspace = true, features = ["recency"] }
 metrics-exporter-prometheus = { workspace = true }
 jsonschema = { workspace = true }
-# The contract's plugin test harness (fake host, door view, reply copies): dev-only, so no shipped image carries it.
+# The facade's `Host::new` takes the contract's test caller binding (`test_caller_binding()`), which
+# only `test-seal` gives and which the facade may not turn on itself: dev-only, so no shipped image
+# carries it.
 busbar-contract = { workspace = true, features = ["test-seal"] }
-# The plugin test facade (SDK-SAFE-TEST-HOST): R131's scan over this repository (`tests/abi_scan.rs`).
+# The plugin test facade (SDK-SAFE-TEST-HOST): R131's scan over this repository (`tests/abi_scan.rs`)
+# and the safe test host the door tests drive (`tests/door_bounds_host.rs`).
 busbar-plugin-test = { workspace = true }
 
 [lints]

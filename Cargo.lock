@@ -293,7 +293,7 @@ dependencies = [
  "busbar-contract",
  "busbar-export-prometheus",
  "busbar-export-prometheus-plugin",
- "busbar-plugin-loader",
+ "busbar-plugin-test",
  "serde_json",
  "zeroize",
 ]

@@ -5,6 +5,9 @@
 //! listener needs, not the host's: the Statement declares both behind the data key, and `serve`
 //! answers them from the host snapshot service (`snapshot.read`) in 1.5.5's bytes, LINKED and
 //! DROPPED IN.
+//!
+//! The Statement's need and the typed instance's route policy run on the safe test host
+//! (`serve_host.rs`); these raw ticketed `serve` transcripts need a ticketed crossing that host lacks.
 
 #[path = "../../export-prometheus/src/snapshot_reader.rs"]
 mod snapshot_reader;
@@ -19,7 +22,7 @@ use busbar_contract::abi::host::service::{SNAPSHOT_SCOPE_HOOKS, SNAPSHOT_SCOPE_W
 use busbar_contract::abi::mechanism::call::{AbiStr, Blob, Outcome};
 use busbar_contract::abi::mechanism::lifecycle::{slot as lc, OpenIn, OpenOut};
 use busbar_contract::abi::sdk::door::{blank_in, blank_out};
-use busbar_contract::export_calls::{ExportCalls, Family, ServeRequest};
+use busbar_contract::export_calls::Family;
 use busbar_contract::services::HostServices;
 use busbar_contract::services::{
     Caller, DiskDest, HookAsk, Later, NestAsk, Ran, Reading, RecordsList, Snapshot, Stored,
@@ -29,7 +32,6 @@ use busbar_plugin_loader::dispatch::{
     in_head, load_dropped, load_linked, out_head, Bind, Budgets, ConnTable, DispatchConfig,
     Dispatcher, Frame, LinkedRow, NoSink, Plugin,
 };
-use busbar_plugin_loader::export_door::ExportInstance;
 use serde_json::{json, Value};
 
 /// The recorder's exposition the whole snapshot holds.
@@ -204,27 +206,8 @@ use artifact::cdylib;
 #[path = "support/inbound.rs"]
 mod inbound;
 
-#[test]
-fn the_listener_need_names_the_existing_data_binding() {
-    let rendered = busbar_contract::abi::mechanism::rendering::read(&row().statement)
-        .expect("the Statement reads");
-    assert_eq!(rendered.needs.len(), 1);
-    let need = &rendered.needs[0];
-    assert_eq!(
-        need.direction,
-        busbar_contract::abi::host::conn::connector::DIRECTION_INBOUND
-    );
-    assert_eq!(need.transport, "http");
-    assert_eq!(need.target_from, "listen");
-    assert!(need.auth.is_empty());
-}
-
 fn row() -> LinkedRow {
     LinkedRow::of(busbar_export_prometheus::door).expect("the linked door renders")
-}
-
-fn loaded(host: Arc<Host>, dropped: bool) -> (Arc<Dispatcher>, Plugin<Export>) {
-    loaded_with_config(host, dropped, DispatchConfig::default())
 }
 
 fn loaded_with_config(
@@ -278,59 +261,6 @@ fn opened_with_config(
     let called = p.call(lc::OPEN, &mut Frame::new(input, out));
     assert_eq!(format!("{:?}", called.outcome), "Ready");
     (d, p)
-}
-
-#[test]
-fn the_host_calls_keep_the_declared_route_policy_and_serve_both_scopes() {
-    for dropped in [false, true] {
-        let host = Arc::new(Host::default());
-        let (d, p) = loaded(host.clone(), dropped);
-        let instance = ExportInstance::open(p, d, br#"{"buffer_seconds":60}"#)
-            .expect("the export instance opens");
-        assert_eq!(instance.public_routes(), ["/metrics", "/metrics/hooks"]);
-        assert_eq!(instance.persistent_routes(), ["/metrics/hooks"]);
-        for (path, content_type, body) in [
-            ("/metrics", "text/plain; version=0.0.4", OWN),
-            (
-                "/metrics/hooks",
-                "text/plain; version=0.0.4; charset=utf-8",
-                "# HELP rr_hits hits\n# TYPE rr_hits counter\nrr_hits{hook=\"rr\"} 4\n",
-            ),
-        ] {
-            let request = ServeRequest {
-                method: "GET",
-                path,
-                query: None,
-                headers: &[],
-                body: &[],
-            };
-            *host.ready.lock().unwrap() = false;
-            let not_ready = instance.serve(&request).expect("the boot answer");
-            assert_eq!(not_ready.status, 503, "dropped={dropped}, {path}");
-            assert_eq!(
-                not_ready.headers,
-                [(String::from("retry-after"), String::from("1"))]
-            );
-            assert!(not_ready.body.is_empty());
-            *host.ready.lock().unwrap() = true;
-            let ready = instance.serve(&request).expect("the recorder answer");
-            assert_eq!(ready.status, 200, "dropped={dropped}, {path}");
-            assert_eq!(
-                ready.headers,
-                [(String::from("content-type"), content_type.to_string())]
-            );
-            assert_eq!(ready.body, body.as_bytes(), "dropped={dropped}, {path}");
-        }
-        assert_eq!(
-            *host.scopes.lock().unwrap(),
-            [
-                SNAPSHOT_SCOPE_WHOLE,
-                SNAPSHOT_SCOPE_WHOLE,
-                SNAPSHOT_SCOPE_HOOKS,
-                SNAPSHOT_SCOPE_HOOKS,
-            ]
-        );
-    }
 }
 
 /// `bytes` a plugin answered under its lease, copied.

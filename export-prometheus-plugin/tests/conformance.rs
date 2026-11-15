@@ -4,6 +4,9 @@
 //! **ONE SCRAPE SINK, BOTH DOORS, ONE TABLE** — the prometheus sink's linked + dropped-in
 //! conformance on the export kind's memory ABI (THE DESIGN §11.4), run against the busbar rev this
 //! repo pins (`.busbar-ref`).
+//!
+//! Its load-time cases run on the safe test host (`conformance_host.rs`); the cases here still cross
+//! lifecycle slots, re-lend a re-call buffer or read the loader's own counts, rows that host lacks.
 
 #[path = "../../export-prometheus/src/snapshot_reader.rs"]
 mod snapshot_reader;
@@ -21,16 +24,14 @@ use busbar_contract::abi::mechanism::call::{
     AbiStr, Blob, InHead, OutHead, Outcome, BLOB_JSON, BLOB_JSONL,
 };
 use busbar_contract::abi::mechanism::lifecycle::{slot as lc, OpenIn, OpenOut, ValidateIn};
-use busbar_contract::abi::mechanism::rendering::RENDERING_MAGIC;
 use busbar_contract::abi::sdk::door::{blank_in, blank_out};
 use busbar_contract::abi::sdk::{MetricFamily, MetricSample};
 use busbar_contract::export_calls::type_word;
 use busbar_plugin_loader::dispatch::kinds::export::Export;
-use busbar_plugin_loader::dispatch::kinds::secret::Secret;
 use busbar_plugin_loader::dispatch::{
     in_head, load_dropped, load_linked, out_head, Bind, Called, ConnTable, Diagnostic,
-    DispatchConfig, Dispatcher, Dropped, EnvelopeSink, Frame, LinkedRow, LoadError, Metric, NoSink,
-    Plugin, NO_BLOB,
+    DispatchConfig, Dispatcher, Dropped, EnvelopeSink, Frame, LinkedRow, Metric, NoSink, Plugin,
+    NO_BLOB,
 };
 use serde_json::{json, Value};
 
@@ -516,45 +517,6 @@ fn a_delivered_metric_batch_produces_no_host_observations_through_either_door() 
 }
 
 #[test]
-fn a_wrong_kind_is_refused() {
-    let d = dispatcher();
-    let err =
-        load_linked::<Secret>(&row(), bind(&d)).expect_err("an export door is not a secret door");
-    assert_eq!(
-        err,
-        LoadError::ManifestKind {
-            stated: busbar_contract::abi::mechanism::KindCode::Export,
-            want: busbar_contract::abi::mechanism::KindCode::Secret,
-        },
-        "the linked row is rejected before its wrong-kind table is read"
-    );
-    let err = load_dropped::<Secret>(&cdylib(), &row().statement, bind(&d))
-        .expect_err("the dropped-in export door is not a secret door");
-    assert_eq!(
-        err,
-        LoadError::ManifestKind {
-            stated: busbar_contract::abi::mechanism::KindCode::Export,
-            want: busbar_contract::abi::mechanism::KindCode::Secret,
-        },
-        "the dropped manifest is rejected before its wrong-kind image is loaded"
-    );
-}
-
-#[test]
-fn a_manifest_stating_the_1_5_5_export_abi_is_refused() {
-    let mut stated = row().statement;
-    let at = RENDERING_MAGIC.len() + 8;
-    assert_eq!(
-        u32::from_le_bytes(stated[at..at + 4].try_into().unwrap()),
-        export::ABI_VERSION
-    );
-    stated[at..at + 4].copy_from_slice(&(export::ABI_VERSION - 1).to_le_bytes());
-    let err = load_dropped::<Export>(&cdylib(), &stated, bind(&dispatcher()))
-        .expect_err("1.5.5's export ABI is refused");
-    assert!(matches!(err, LoadError::ManifestKindAbi { .. }), "{err:?}");
-}
-
-#[test]
 fn lifecycle_and_configured_examples_cross_both_real_doors() {
     use busbar_contract::abi::export::{CheckInstance, CHECK_PHASE_INSTANCES, CHECK_PHASE_LIMITS};
     use busbar_contract::abi::mechanism::lifecycle::{RefreshIn, ReleaseIn, TickIn, TickOut};
@@ -883,32 +845,4 @@ fn the_real_scrape_instance_preserves_policy_refresh_recall_and_drop() {
             "dropping the actual sink crosses its CLOSE exactly once"
         );
     }
-}
-
-#[test]
-fn declared_needs_and_requested_profile_match_the_actual_plugin() {
-    let rendered = busbar_contract::abi::mechanism::rendering::read(&row().statement)
-        .expect("the actual Statement renders");
-    let declares: Value =
-        serde_json::from_str(busbar_export_prometheus::DECLARES).expect("declares JSON");
-    let mut actual: Vec<_> = rendered
-        .needs
-        .iter()
-        .map(|need| need.transport.as_str())
-        .collect();
-    actual.sort();
-    actual.dedup();
-    let mut declared: Vec<_> = declares["needs"]
-        .as_array()
-        .expect("declared transport names")
-        .iter()
-        .map(|name| name.as_str().expect("transport name"))
-        .collect();
-    declared.sort();
-    declared.dedup();
-    assert_eq!(actual, declared);
-    assert!(
-        !(cfg!(debug_assertions) && std::env::var_os("BUSBAR_EXPECT_RELEASE").is_some()),
-        "BUSBAR_EXPECT_RELEASE requires --release"
-    );
 }

@@ -16,8 +16,10 @@ pub fn cdylib() -> PathBuf {
             exe.parent()
                 .and_then(|d| d.parent())
                 .expect("target/<profile>")
-                .join(busbar_plugin_loader::plugin_library_filename(
-                    "busbar_export_prometheus_plugin",
+                .join(format!(
+                    "{}busbar_export_prometheus_plugin{}",
+                    std::env::consts::DLL_PREFIX,
+                    std::env::consts::DLL_SUFFIX
                 ))
         }
     };

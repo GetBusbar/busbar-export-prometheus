@@ -31,13 +31,16 @@ busbar-contract = { workspace = true }
 [dev-dependencies]
 # The conformance test opens this crate's own cdylib WITH its dropped-in door on (see `[features]`).
 busbar-export-prometheus-plugin = { path = ".", features = ["dropped-in"] }
-# The conformance test loads the built cdylib and the linked door over the REAL loader and drives
-# both through the one dispatcher — dev-only, never in the shipped artifact. Same pinned rev as the
-# logic crate's busbar-contract, so one busbar source resolves.
-busbar-plugin-loader = { workspace = true , features = ["test-support"] }
+# The plugin test facade (SDK-SAFE-TEST-HOST): the conformance tests load the built cdylib and the
+# linked door through the loader's own admit path and drive both through the one dispatcher, with no
+# `unsafe` — dev-only, never in the shipped artifact. Same pinned rev as the logic crate's
+# busbar-contract, so one busbar source resolves.
+busbar-plugin-test = { workspace = true }
 serde_json = { workspace = true }
 zeroize = { workspace = true }
 
+# The facade's `Host::new` takes the contract's test caller binding (`test_caller_binding()`), which
+# only `test-seal` gives and which the facade may not turn on itself (core's test_seal_is_dev_only).
 busbar-contract = { workspace = true, features = ["test-seal"] }
 [lints]
 workspace = true

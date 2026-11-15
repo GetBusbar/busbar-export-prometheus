@@ -1,18 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The door's size bounds and read hints, driven through the real export door: `scrape` refuses a
-//! rendering past the export answer limit and a snapshot missing a required text with words;
-//! `serve` keeps one read hint per snapshot scope and never allocates for a short answer no
-//! renderable snapshot could need.
+//! The door's read hints, driven through the real export door: `serve` keeps one read hint per
+//! snapshot scope and never allocates for a short answer no renderable snapshot could need. The
+//! `scrape` bounds run on the safe test host (`door_bounds_host.rs`); these two cases script the raw
+//! `snapshot.read` host slot (the capacity each read is lent), which that host does not expose yet.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::size_of;
 
-use busbar_contract::abi::export::{
-    self, Ops, ScrapeFamily, ScrapeIn, ScrapeLabel, ScrapeOut, ScrapeSample, ServeIn, ServeOut,
-};
+use busbar_contract::abi::export::{self, Ops, ScrapeFamily, ScrapeSample, ServeIn, ServeOut};
 use busbar_contract::abi::host::service::{
     HostSlots, ServiceOut, SnapshotReadIn, SERVICES, SNAPSHOT_SCOPE_HOOKS, SNAPSHOT_SCOPE_WHOLE,
 };
@@ -205,53 +203,6 @@ fn get(table: &Ops, instance: *mut c_void, path: &'static str) -> (Outcome, u16,
     (outcome, output.status_code, error_of(output.head.error))
 }
 
-/// `scrape` of `families` into a `cap`-byte buffer: the outcome, `written`, `needed` and the
-/// error text.
-fn scrape(
-    table: &Ops,
-    instance: *mut c_void,
-    families: &[ScrapeFamily],
-    cap: usize,
-) -> (Outcome, usize, usize, String) {
-    let mut buf = vec![0u8; cap];
-    let mut input: ScrapeIn = blank_in();
-    input.head = head::<ScrapeIn>(export::slot::SCRAPE);
-    input.families = families.as_ptr();
-    input.families_len = families.len();
-    input.buf = buf.as_mut_ptr();
-    input.cap = buf.len();
-    let mut output: ScrapeOut = blank_out();
-    output.head.size = size_of::<ScrapeOut>() as u32;
-    // SAFETY: the live instance; exact-sized initialized records; the families, their samples,
-    // labels and strings and the buffer all outlive the call.
-    let outcome = unsafe {
-        table.scrape.unwrap()(
-            instance,
-            (&input as *const ScrapeIn).cast(),
-            (&mut output as *mut ScrapeOut).cast(),
-        )
-    }
-    .outcome();
-    (
-        outcome,
-        output.written,
-        output.needed,
-        error_of(output.head.error),
-    )
-}
-
-fn family(name: AbiStr, samples: &[ScrapeSample]) -> ScrapeFamily {
-    ScrapeFamily {
-        name,
-        help: AbiStr::ZERO,
-        unit: AbiStr::ZERO,
-        kind: export::SCRAPE_KIND_COUNTER,
-        _reserved: [0; 7],
-        samples: samples.as_ptr(),
-        samples_len: samples.len(),
-    }
-}
-
 #[test]
 fn each_snapshot_scope_keeps_its_own_read_hint() {
     HUGE.with(|h| h.set(false));
@@ -296,132 +247,5 @@ fn a_short_answer_past_any_renderable_snapshot_is_refused_before_allocating() {
         READS.with(|r| r.borrow().len()),
         1,
         "no re-call buffer is allocated for the short answer"
-    );
-}
-
-#[test]
-fn a_scrape_past_the_export_answer_limit_is_failed_with_words_not_answered_short() {
-    let value = vec![b'1'; 17 * 1024 * 1024];
-    let samples = [ScrapeSample {
-        name: abi(b"big_total"),
-        labels: std::ptr::null(),
-        labels_len: 0,
-        value: abi(&value),
-    }];
-    let families = [family(abi(b"big_total"), &samples)];
-    let (outcome, written, needed, error) =
-        with_instance(|table, instance| scrape(table, instance, &families, 64 * 1024));
-    assert_eq!(outcome, Outcome::Failed);
-    assert_eq!(
-        (written, needed),
-        (0, 0),
-        "never a short answer past the limit"
-    );
-    assert_eq!(
-        error,
-        "the rendered snapshot exceeds the export answer limit"
-    );
-}
-
-#[test]
-fn a_scrape_snapshot_missing_a_required_text_is_failed_with_words() {
-    let unnamed =
-        "the host's scrape snapshot lacks a family name, sample name, label or sample value";
-    let label = [ScrapeLabel {
-        key: abi(b"pool"),
-        value: AbiStr::ZERO,
-    }];
-    let keyless = [ScrapeLabel {
-        key: AbiStr::ZERO,
-        value: abi(b"a"),
-    }];
-    let named = [ScrapeSample {
-        name: abi(b"m"),
-        labels: std::ptr::null(),
-        labels_len: 0,
-        value: abi(b"1"),
-    }];
-    let no_name = [ScrapeSample {
-        name: AbiStr::ZERO,
-        ..named[0]
-    }];
-    let no_value = [ScrapeSample {
-        value: AbiStr::ZERO,
-        ..named[0]
-    }];
-    let no_label_value = [ScrapeSample {
-        labels: label.as_ptr(),
-        labels_len: 1,
-        ..named[0]
-    }];
-    let no_label_key = [ScrapeSample {
-        labels: keyless.as_ptr(),
-        labels_len: 1,
-        ..named[0]
-    }];
-    let cases = [
-        family(AbiStr::ZERO, &named),
-        family(abi(b"m"), &no_name),
-        family(abi(b"m"), &no_value),
-        family(abi(b"m"), &no_label_value),
-        family(abi(b"m"), &no_label_key),
-    ];
-    for (index, case) in cases.iter().enumerate() {
-        let (outcome, written, needed, error) = with_instance(|table, instance| {
-            scrape(table, instance, std::slice::from_ref(case), 64 * 1024)
-        });
-        assert_eq!(outcome, Outcome::Failed, "case {index}");
-        assert_eq!((written, needed), (0, 0), "case {index}");
-        assert_eq!(error, unnamed, "case {index}");
-    }
-    let (outcome, written, _, error) =
-        with_instance(|table, instance| scrape(table, instance, &[family(abi(b"m"), &named)], 64));
-    assert_eq!(outcome, Outcome::Ready, "{error}");
-    assert_eq!(written, "# TYPE m counter\nm 1\n\n".len());
-}
-
-#[test]
-fn present_but_empty_texts_render_as_empty_not_as_absent() {
-    let empty = [ScrapeLabel {
-        key: abi(b"pool"),
-        value: abi(b""),
-    }];
-    let samples = [ScrapeSample {
-        name: abi(b"m"),
-        labels: empty.as_ptr(),
-        labels_len: 1,
-        value: abi(b"1"),
-    }];
-    let families = [ScrapeFamily {
-        help: abi(b""),
-        ..family(abi(b"m"), &samples)
-    }];
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut input: ScrapeIn = blank_in();
-    input.head = head::<ScrapeIn>(export::slot::SCRAPE);
-    input.families = families.as_ptr();
-    input.families_len = families.len();
-    input.buf = buf.as_mut_ptr();
-    input.cap = buf.len();
-    let mut output: ScrapeOut = blank_out();
-    output.head.size = size_of::<ScrapeOut>() as u32;
-    let (outcome, error) = with_instance(|table, instance| {
-        // SAFETY: the live instance; exact-sized initialized records; the families, their
-        // samples, labels and strings and the buffer all outlive the call.
-        let outcome = unsafe {
-            table.scrape.unwrap()(
-                instance,
-                (&input as *const ScrapeIn).cast(),
-                (&mut output as *mut ScrapeOut).cast(),
-            )
-        }
-        .outcome();
-        (outcome, error_of(output.head.error))
-    });
-    assert_eq!(outcome, Outcome::Ready, "{error}");
-    assert_eq!(
-        &buf[..output.written],
-        b"# HELP m \n# TYPE m counter\nm{pool=\"\"} 1\n\n",
-        "an empty label value and an empty HELP are text the host gave, not missing text"
     );
 }
