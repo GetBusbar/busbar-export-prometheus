@@ -36,6 +36,8 @@ busbar-export-prometheus-plugin = { path = ".", features = ["dropped-in"] }
 # `unsafe` — dev-only, never in the shipped artifact. Same pinned rev as the logic crate's
 # busbar-contract, so one busbar source resolves.
 busbar-plugin-test = { workspace = true }
+# The loader dispatch that the tests not yet ported (check, one_instance, recorder, serve, conformance) still import.
+busbar-plugin-loader = { workspace = true, features = ["test-support"] }
 serde_json = { workspace = true }
 zeroize = { workspace = true }
 
