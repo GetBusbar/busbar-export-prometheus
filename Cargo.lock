@@ -211,7 +211,7 @@ checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 [[package]]
 name = "busbar-contract"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=dee8d92de9979c35756184bf5b430ebf5d9c3c16#dee8d92de9979c35756184bf5b430ebf5d9c3c16"
+source = "git+https://github.com/GetBusbar/busbar?rev=4528d4c3b20a14d88efd4cff94b988c1def535c7#4528d4c3b20a14d88efd4cff94b988c1def535c7"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -246,7 +246,7 @@ dependencies = [
 [[package]]
 name = "busbar-crypto"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=dee8d92de9979c35756184bf5b430ebf5d9c3c16#dee8d92de9979c35756184bf5b430ebf5d9c3c16"
+source = "git+https://github.com/GetBusbar/busbar?rev=4528d4c3b20a14d88efd4cff94b988c1def535c7#4528d4c3b20a14d88efd4cff94b988c1def535c7"
 dependencies = [
  "busbar-crypto-backend",
  "dimpl",
@@ -274,13 +274,11 @@ dependencies = [
 name = "busbar-export-prometheus"
 version = "1.6.0"
 dependencies = [
- "busbar-contract",
+ "busbar-plugin-abi",
  "busbar-plugin-test",
  "foldhash",
  "jsonschema",
- "metrics",
  "metrics-exporter-prometheus",
- "metrics-util",
  "serde",
  "serde_json",
  "zeroize",
@@ -290,24 +288,32 @@ dependencies = [
 name = "busbar-export-prometheus-plugin"
 version = "1.6.0"
 dependencies = [
- "busbar-contract",
  "busbar-export-prometheus",
- "busbar-export-prometheus-plugin",
- "busbar-plugin-loader",
- "busbar-plugin-test",
- "serde_json",
- "zeroize",
+ "busbar-plugin-abi",
+]
+
+[[package]]
+name = "busbar-ffi"
+version = "1.6.0"
+source = "git+https://github.com/GetBusbar/busbar?rev=4528d4c3b20a14d88efd4cff94b988c1def535c7#4528d4c3b20a14d88efd4cff94b988c1def535c7"
+dependencies = [
+ "libloading",
+ "loom",
+ "object",
+ "zerocopy",
 ]
 
 [[package]]
 name = "busbar-plugin-abi"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=dee8d92de9979c35756184bf5b430ebf5d9c3c16#dee8d92de9979c35756184bf5b430ebf5d9c3c16"
+source = "git+https://github.com/GetBusbar/busbar?rev=4528d4c3b20a14d88efd4cff94b988c1def535c7#4528d4c3b20a14d88efd4cff94b988c1def535c7"
 dependencies = [
  "aho-corasick",
  "arc-swap",
  "base64 0.22.1",
  "busbar-crypto",
+ "busbar-ffi",
+ "crossbeam-queue",
  "hex",
  "percent-encoding",
  "zerocopy",
@@ -317,10 +323,11 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-loader"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=dee8d92de9979c35756184bf5b430ebf5d9c3c16#dee8d92de9979c35756184bf5b430ebf5d9c3c16"
+source = "git+https://github.com/GetBusbar/busbar?rev=4528d4c3b20a14d88efd4cff94b988c1def535c7#4528d4c3b20a14d88efd4cff94b988c1def535c7"
 dependencies = [
  "arc-swap",
  "busbar-contract",
+ "busbar-ffi",
  "busbar-plugin-abi",
  "flate2",
  "foldhash",
@@ -331,6 +338,7 @@ dependencies = [
  "olpc-cjson",
  "serde",
  "serde_json",
+ "sonic-rs",
  "tar",
  "time",
  "tokio",
@@ -342,10 +350,12 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-test"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=dee8d92de9979c35756184bf5b430ebf5d9c3c16#dee8d92de9979c35756184bf5b430ebf5d9c3c16"
+source = "git+https://github.com/GetBusbar/busbar?rev=4528d4c3b20a14d88efd4cff94b988c1def535c7#4528d4c3b20a14d88efd4cff94b988c1def535c7"
 dependencies = [
  "busbar-contract",
+ "busbar-plugin-abi",
  "busbar-plugin-loader",
+ "zeroize",
 ]
 
 [[package]]
@@ -444,6 +454,15 @@ name = "crossbeam-epoch"
 version = "0.9.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2d6914041f254d6e9176c01941b21115dcfb7089e55135a35411081bd106ef3f"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-queue"
+version = "0.3.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03e8bd762f7479489c70ed6c768ddca99d7296857de437a68dcb2a94365b3fae"
 dependencies = [
  "crossbeam-utils",
 ]
@@ -1266,6 +1285,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "object"
+version = "0.37.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ff76201f031d8863c38aa7f905eca4f53abbfa15f609db4277d44cd8938f33fe"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "oid-registry"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1280,7 +1308,7 @@ version = "0.1.4"
 source = "git+https://github.com/MattJackson/olpc-cjson?rev=0a96a65b1122a2bbb93fd36cae3b36dd2b045c7e#0a96a65b1122a2bbb93fd36cae3b36dd2b045c7e"
 dependencies = [
  "serde",
- "serde_json",
+ "sonic-rs",
  "unicode-normalization",
 ]
 
