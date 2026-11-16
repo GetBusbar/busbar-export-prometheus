@@ -142,17 +142,17 @@ fn view(bytes: &[u8], names: bool) -> Result<Snapshot<'_>, Fail> {
             if inner.tag != tag::M_SAMPLE {
                 continue;
             }
-            sample(&mut out, &name, &inner)?;
+            sample(&mut out, name.clone(), &inner)?;
         }
     }
     Ok(out)
 }
 
 /// One sample of the family `name`, added to the last family of `out`.
-fn sample<'a>(out: &mut Snapshot<'a>, name: &Cow<'a, str>, rec: &Rec<'a>) -> Result<(), Fail> {
+fn sample<'a>(out: &mut Snapshot<'a>, name: Cow<'a, str>, rec: &Rec<'a>) -> Result<(), Fail> {
     let (s, tail): (SampleRec, &'a [u8]) = rec.pod_tail()?;
     let spelled: Cow<'a, str> = match s.role {
-        SAMPLE_VALUE | SAMPLE_QUANTILE => name.clone(),
+        SAMPLE_VALUE | SAMPLE_QUANTILE => name,
         SAMPLE_BUCKET => Cow::Owned(format!("{name}_bucket")),
         SAMPLE_SUM => Cow::Owned(format!("{name}_sum")),
         SAMPLE_COUNT => Cow::Owned(format!("{name}_count")),
