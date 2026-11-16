@@ -250,7 +250,9 @@ fn an_empty_snapshot_renders_an_empty_body() {
 
 #[test]
 fn a_scope_this_sink_did_not_declare_is_refused() {
-    let err = render(9, Reply::new().as_bytes()).expect_err("scope 9 is not declared");
+    let Err(err) = render(9, Reply::new().as_bytes()) else {
+        panic!("scope 9 is not declared")
+    };
     assert_eq!(err.code(), R_UNSUPPORTED);
 }
 
@@ -258,13 +260,17 @@ fn a_scope_this_sink_did_not_declare_is_refused() {
 fn a_snapshot_that_is_not_one_family_record_per_family_is_refused_invalid() {
     let mut snap = Reply::new();
     snap.put_text(tag::M_NAME, "stray").unwrap();
-    let err = render(SCOPE_METRICS, snap.as_bytes()).expect_err("a stray record");
+    let Err(err) = render(SCOPE_METRICS, snap.as_bytes()) else {
+        panic!("a stray record")
+    };
     assert_eq!(err.code(), R_INVALID);
 
     let mut snap = Reply::new();
     family(&mut snap, FAMILY_GAUGE, "g", None, &[value(1.0, &[])]);
     let cut = &snap.as_bytes()[..snap.len() - 8];
-    let err = render(SCOPE_METRICS, cut).expect_err("a truncated record");
+    let Err(err) = render(SCOPE_METRICS, cut) else {
+        panic!("a truncated record")
+    };
     assert_eq!(err.code(), R_INVALID);
 }
 
@@ -282,7 +288,9 @@ fn a_family_without_a_name_is_refused_invalid() {
         tail.as_bytes(),
     )
     .unwrap();
-    let err = render(SCOPE_METRICS, snap.as_bytes()).expect_err("no M_NAME");
+    let Err(err) = render(SCOPE_METRICS, snap.as_bytes()) else {
+        panic!("no M_NAME")
+    };
     assert_eq!(err.code(), R_INVALID);
 }
 
