@@ -3,47 +3,56 @@
 
 //! Wiping custody for the texts the request-path modules copy out of a snapshot. The wipes live
 //! here, outside the request-path marker, so the marked modules name no `zeroize` item: they open
-//! a buffer, hand a copied text back, or hand a decoded snapshot back, and what is wiped, and how, is
-//! decided in this one place.
+//! a buffer, hand a copied text back, and what is wiped, and how, is decided in this one place.
 
 use std::borrow::Cow;
 
-use busbar_contract::secure::SecureString;
 use zeroize::Zeroize;
 
-/// The snapshot read buffer: zeroed `u64` words (the 8-aligned layout `snapshot.read` writes
-/// into), reserved once at their final size and wiped before they are freed. It hands out only a
-/// slice, so it never grows.
-pub(crate) struct Words(Vec<u64>);
+/// A text buffer that is wiped, whole capacity included, when it drops. A buffer is reserved at its
+/// final size, so a write never grows it and a growth never frees an unwiped prefix.
+pub(crate) struct SecureString(String);
 
-impl std::ops::Deref for Words {
-    type Target = [u64];
-    fn deref(&self) -> &[u64] {
+impl SecureString {
+    #[cfg(test)]
+    pub(crate) const fn new() -> Self {
+        Self(String::new())
+    }
+
+    pub(crate) fn with_capacity(n: usize) -> Self {
+        Self(String::with_capacity(n))
+    }
+
+    pub(crate) fn push_str(&mut self, s: &str) {
+        self.0.push_str(s);
+    }
+
+    pub(crate) fn push(&mut self, c: char) {
+        self.0.push(c);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+
+    /// The text, taken out: the buffer left behind is empty, and the text is the caller's to wipe.
+    pub(crate) fn into_string(mut self) -> String {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl std::ops::Deref for SecureString {
+    type Target = str;
+    fn deref(&self) -> &str {
         &self.0
     }
 }
 
-impl std::ops::DerefMut for Words {
-    fn deref_mut(&mut self) -> &mut [u64] {
-        &mut self.0
-    }
-}
-
-impl Drop for Words {
+impl Drop for SecureString {
     fn drop(&mut self) {
         self.0.zeroize();
     }
-}
-
-/// A wiping word buffer of at least `bytes` bytes (zeroed, 8-aligned), or `None` when the
-/// reservation fails. The one reservation is exact and the zero fill stays within it, so no block
-/// is ever released unwiped.
-pub(crate) fn words(bytes: usize) -> Option<Words> {
-    let words = bytes.div_ceil(std::mem::size_of::<u64>());
-    let mut buffer = Words(Vec::new());
-    buffer.0.try_reserve_exact(words).ok()?;
-    buffer.0.resize(words, 0);
-    Some(buffer)
 }
 
 /// `bytes` read lossily as UTF-8 into a text sized for the worst case up front (an invalid
@@ -68,17 +77,11 @@ pub(crate) fn cow(text: &mut Cow<'_, str>) {
     }
 }
 
-/// Wipe every text of the SDK's decoded snapshot families (the `unit`, which the exposition omits,
-/// included).
-pub(crate) fn families(families: &mut [busbar_contract::export_calls::Family]) {
-    for f in families {
-        f.name.zeroize();
-        f.help.zeroize();
-        f.unit.zeroize();
-        for s in &mut f.samples {
-            s.name.zeroize();
-            s.labels.zeroize();
-            s.value.zeroize();
-        }
+/// The reference renderer writes with `write!`.
+#[cfg(test)]
+impl std::fmt::Write for SecureString {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.push_str(s);
+        Ok(())
     }
 }

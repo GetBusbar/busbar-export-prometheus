@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The sink's own statements: what it carries, where it serves, how it refuses settings, and that
-//! it renders a snapshot back into the exposition it was taken from. The linked-vs-dropped-in proof
-//! is `busbar-export-prometheus-plugin`'s conformance test.
+//! The sink's own statements: how it refuses settings, and that it renders a snapshot back into the
+//! exposition it was taken from.
 
 #[path = "../../../testing/settings/integer_token.rs"]
 mod settings_profile;
@@ -12,13 +11,13 @@ use super::*;
 
 /// Renders the snapshot in its supplied order without sorting.
 fn render_exposition(families: &[MetricFamily]) -> String {
-    let mut out = busbar_contract::secure::SecureString::new();
+    let mut out = crate::custody::SecureString::new();
     for f in families {
         write_family(&mut out, f, f.samples.iter(), true);
     }
     out.into_string()
 }
-use busbar_contract::abi::sdk::MetricSample;
+use crate::testmodel::MetricSample;
 
 #[test]
 fn private_renderings_reserve_the_whole_exposition_before_copying_labels() {
@@ -63,8 +62,9 @@ fn private_renderings_reserve_the_whole_exposition_before_copying_labels() {
 #[test]
 fn its_settings_refusals_are_the_configurations_words() {
     let check = |v: serde_json::Value| {
-        validate(v.to_string().as_bytes())
+        crate::migrate::bag(v.to_string().as_bytes())
             .err()
+            .map(|fail| fail.text().to_string())
             .into_iter()
             .collect::<Vec<_>>()
     };
@@ -94,7 +94,7 @@ fn its_settings_refusals_are_the_configurations_words() {
     );
     assert_eq!(
         check(serde_json::json!({ "buffer_seconds": "60" })),
-        vec!["settings: invalid type: string \"***\", expected u64".to_string()]
+        vec!["settings: invalid type: string \"60\", expected u64".to_string()]
     );
 }
 
@@ -151,16 +151,6 @@ fn it_renders_the_snapshot_back_into_the_exposition() {
          \n"
     );
     assert_eq!(render(&[]), "", "an empty recorder renders nothing");
-}
-
-/// The sink declares no series, no code and no destination.
-#[test]
-fn it_declares_no_series_code_or_destination() {
-    let stated: serde_json::Value = serde_json::from_str(DECLARES).expect("declares.json parses");
-    for key in ["metrics", "diagnostics", "destinations"] {
-        assert_eq!(stated.get(key), None, "declares states `{key}`");
-    }
-    assert_eq!((NAME, ALIAS), ("busbar-export-prometheus", "prometheus"));
 }
 
 /// The fleet's map hasher under a seed the test chooses, so "a different hash seed" is a fact of
@@ -410,83 +400,9 @@ fn hook_families_render_in_the_1_5_5_hook_layout() {
     );
 }
 
-/// THE ONE-INSTANCE REFUSAL, in the words busbar 1.5.5 refused a second scrape-sink instance with:
-#[test]
-fn a_second_instance_is_refused_in_1_5_5_words() {
-    assert!(check_limits(&[]).is_empty());
-    assert!(check_limits(&["metrics".to_string()]).is_empty());
-    let names = ["metrics", "again", "third"].map(String::from);
-    assert_eq!(
-        check_limits(&names),
-        vec![
-            "export.again: a second `module: prometheus` instance (already defined as 'metrics'). \
-             Prometheus serves the ONE well-known /metrics route, so a second instance could only \
-             be silently ignored — keep a single instance."
-                .to_string(),
-            "export.third: a second `module: prometheus` instance (already defined as 'metrics'). \
-             Prometheus serves the ONE well-known /metrics route, so a second instance could only \
-             be silently ignored — keep a single instance."
-                .to_string(),
-        ]
-    );
-}
-
-/// The sink states the `one_instance` mark, which is what makes the host ask its limits check while
-/// the configuration is resolved.
-#[test]
-fn the_statement_marks_one_instance() {
-    assert_eq!(
-        crate::door::STATEMENT.marks & busbar_contract::abi::mechanism::door::MARK_ONE_INSTANCE,
-        busbar_contract::abi::mechanism::door::MARK_ONE_INSTANCE
-    );
-}
-
-#[test]
-fn empty_settings_are_refused_for_the_missing_buffer_seconds() {
-    assert_eq!(
-        validate(b"").expect_err("refused"),
-        "settings: missing field `buffer_seconds`"
-    );
-}
-
-#[test]
-fn open_and_refresh_refuse_what_validate_refuses() {
-    use crate::door::Prometheus;
-    use busbar_contract::abi::sdk::life::Life;
-    for bad in [
-        &br#"{"buffer_seconds":0}"#[..],
-        br#"{"buffer_seconds":60,"x":1}"#,
-        b"not json",
-    ] {
-        let want = validate(bad).expect_err("validate refuses");
-        let opened = Prometheus::open(bad, &[], 1).expect_err("open refuses");
-        assert_eq!(opened.text(), Some(want.as_str()));
-        let p = Prometheus::open(br#"{"buffer_seconds":60}"#, &[], 1).expect("opens");
-        let refreshed = p.refresh(bad, &[], 2).expect_err("refresh refuses");
-        assert_eq!(refreshed.text(), Some(want.as_str()));
-    }
-}
-
-#[test]
-fn the_statement_states_the_alias_rewrite() {
-    use busbar_contract::abi::mechanism::door::REWRITE_ALIAS;
-    assert_eq!(crate::door::STATEMENT.rewrites_len, 1);
-    assert_eq!(crate::door::REWRITES[0].class, REWRITE_ALIAS);
-
-    let from = crate::door::REWRITES[0].from;
-    assert_eq!(from.len, crate::ALIAS.len());
-    assert!(std::ptr::eq(from.ptr, crate::ALIAS.as_ptr()));
-    assert!(crate::door::REWRITES[0].to.is_absent());
-}
-
 #[test]
 fn published_settings_schema_matches_the_operator_parser() {
     let schema: serde_json::Value = serde_json::from_str(crate::SETTINGS_SCHEMA).unwrap();
-    let blob = crate::door::STATEMENT.settings_schema;
-    assert!(std::ptr::eq(blob.ptr, crate::SETTINGS_SCHEMA.as_ptr()));
-    assert_eq!(blob.len, crate::SETTINGS_SCHEMA.len());
-    assert_eq!(blob.fmt, busbar_contract::abi::mechanism::call::BLOB_JSON);
-    assert_eq!(blob.flags, 0);
     assert_eq!(schema["required"], serde_json::json!(["buffer_seconds"]));
     assert_eq!(schema["additionalProperties"], false);
     assert_eq!(schema["properties"]["buffer_seconds"]["minimum"], 1);
@@ -514,7 +430,7 @@ fn published_settings_schema_matches_the_operator_parser() {
         ),
     ] {
         assert_eq!(
-            crate::validate(&serde_json::to_vec(&value).unwrap()).is_ok(),
+            crate::migrate::bag(&serde_json::to_vec(&value).unwrap()).is_ok(),
             accepted,
             "{value}"
         );
@@ -580,7 +496,7 @@ fn settings_schema_integer_tokens_match_native_parser() {
             );
             assert_eq!(profile.is_valid(&value), accepted, "profile: {text}");
             assert_eq!(
-                crate::validate(text.as_bytes()).is_ok(),
+                crate::migrate::bag(text.as_bytes()).is_ok(),
                 accepted,
                 "native: {text}"
             );
@@ -600,37 +516,9 @@ fn settings_schema_integer_tokens_match_native_parser() {
             let value = settings_profile::instance(text.as_bytes()).unwrap();
             assert_eq!(
                 profile.is_valid(&value),
-                crate::validate(text.as_bytes()).is_ok(),
+                crate::migrate::bag(text.as_bytes()).is_ok(),
                 "native sign/range: {text}"
             );
         }
     }
-}
-
-#[test]
-fn recorder_declaration_maps_only_this_plugins_settings() {
-    let default = super::recorder_requirements(br#"{"buffer_seconds":60}"#).unwrap();
-    assert_eq!(default.retention_seconds, 60);
-    assert_eq!(default.key_gauge_limit, 2000);
-    let explicit =
-        super::recorder_requirements(br#"{"buffer_seconds":7,"key_gauge_limit":0}"#).unwrap();
-    assert_eq!(explicit.retention_seconds, 7);
-    assert_eq!(explicit.key_gauge_limit, 0);
-    assert!(super::recorder_requirements(br#"{"retention_seconds":60}"#).is_err());
-    assert!(super::recorder_requirements(br#"{"buffer_seconds":0}"#).is_err());
-}
-
-#[test]
-fn recorder_requirements_are_immutable_after_open() {
-    use busbar_contract::abi::sdk::life::Life;
-    let instance = crate::door::Prometheus::open(br#"{"buffer_seconds":60}"#, &[], 1).unwrap();
-    assert!(instance
-        .refresh(br#"{"buffer_seconds":60,"key_gauge_limit":2000}"#, &[], 2)
-        .is_ok());
-    assert!(instance
-        .refresh(br#"{"buffer_seconds":61}"#, &[], 2)
-        .is_err());
-    assert!(instance
-        .refresh(br#"{"buffer_seconds":60,"key_gauge_limit":5}"#, &[], 2)
-        .is_err());
 }

@@ -3,13 +3,11 @@
 
 //! THE EXPOSITION ENGINE: one snapshot, viewed in place, rendered in one exactly-sized write.
 //!
-//! The snapshot's texts are BORROWED from whoever holds them (the SDK's decoded families for
-//! `serve`, the host's lent records for `scrape`); only a text that normalization or escaping
-//! changes is copied, and that copy is wiped when the view drops. Families, samples and labels
-//! live in three flat arenas sized exactly up front, the stable order is a list of indices, and
-//! the rendering is counted first, then written once into a buffer of exactly that size (or
-//! straight into the host's buffer), so no private prefix is ever reallocated.
-
+//! The snapshot's texts are BORROWED from the records core lent (`snapshot`); only a text that
+//! normalization, escaping or the sample's role changes is copied, and that copy is wiped when the
+//! view drops. Families, samples and labels live in three flat arenas sized exactly up front, the
+//! stable order is a list of indices, and the rendering is counted first, then written once into a
+//! buffer of exactly that size, so no private prefix is ever reallocated.
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::ops::Range;
@@ -272,15 +270,9 @@ impl Count {
     }
 }
 
-impl Sink for busbar_contract::secure::SecureString {
+impl Sink for crate::custody::SecureString {
     fn put(&mut self, s: &str) {
         self.push_str(s);
-    }
-}
-
-impl Sink for busbar_contract::abi::sdk::HostBuf<'_, u8> {
-    fn put(&mut self, s: &str) {
-        self.extend(s.as_bytes());
     }
 }
 

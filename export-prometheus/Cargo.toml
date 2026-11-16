@@ -5,21 +5,19 @@ version = "1.6.0"
 publish.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "The prometheus export sink: serves the host recorder's snapshot at /metrics and /metrics/hooks. Linked into the shipped binary, or dropped in as a signed tarball, with one registration and one contract."
+description = "The prometheus export sink: renders core's metric snapshot as the Prometheus text exposition for /metrics and /metrics/hooks. Linked into the shipped binary, or dropped in as a signed tarball, with one header and one contract."
 license.workspace = true
 
 [lib]
-# rlib only: the logic and its door. A build that LINKS this crate registers `door::door` as its row
-# (no symbol is exported from here); the dropped-in cdylib is `busbar-export-prometheus-plugin` (same
-# repo), which exports the same door as `busbar_plugin_door`.
+# rlib only: the logic and its header. A build that LINKS this crate registers `PLUGIN` (no symbol is
+# exported from here); the dropped-in cdylib is `busbar-export-prometheus-plugin` (same repo), which
+# exports the same header as `busbar_plugin`.
 crate-type = ["rlib"]
 
 [dependencies]
-# The ONE busbar crate a plugin names (#40: contract only; DECISIONS #84 merged the plugin SDK into it
-# as `busbar_contract::abi::sdk`, so a plugin's busbar closure is exactly busbar-contract). Pinned by
-# git rev to the busbar commit in `.busbar-ref`; a busbar build that links this crate `[patch]`es the
-# busbar git source to its own tree, so ONE copy of the contract links.
-busbar-contract = { workspace = true }
+# The ONE busbar crate a plugin names: the MIN-3 interface (IF §1, rule 1a). Pinned by git rev to the
+# busbar commit in `.busbar-ref`.
+busbar-plugin-abi = { workspace = true }
 # The settings shape this sink validates (`buffer_seconds`, `key_gauge_limit`) is parsed with serde so
 # its refusals read exactly as the configuration's own settings errors always have.
 serde = { workspace = true }
@@ -29,22 +27,11 @@ zeroize = { workspace = true }
 [dev-dependencies]
 # The fleet map hasher, seeded by the hash-order determinism test.
 foldhash = { workspace = true }
-metrics = { workspace = true }
-metrics-util = { workspace = true, features = ["recency"] }
 metrics-exporter-prometheus = { workspace = true }
 jsonschema = { workspace = true }
-# The contract's plugin test harness (fake host, door view, reply copies): dev-only, so no shipped image carries it.
-busbar-contract = { workspace = true, features = ["test-seal"] }
+# The plugin test facade (SDK-SAFE-TEST-HOST) and the conformance suites (IF §14): the package's only
+# busbar dev-dependency (rule 1b). R131's scan over this repository is `tests/abi_scan.rs`.
+busbar-plugin-test = { workspace = true }
 
 [lints]
 workspace = true
-
-# Owner test sources consumed only by the assembly test harness.
-[package.metadata.busbar.test-sources]
-root = "tests/root/mod.rs"
-common = "tests/common/mod.rs"
-
-# The exposition hot paths through the real door (`serve`, `scrape`): CPU and allocations per call.
-[[bench]]
-name = "expose"
-harness = false
