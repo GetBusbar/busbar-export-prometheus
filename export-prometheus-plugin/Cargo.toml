@@ -9,43 +9,17 @@ description = "First-party signed kind:export plugin cdylib: the prometheus expo
 license.workspace = true
 
 [lib]
-# cdylib: the DROPPED-IN door, exporting `busbar_plugin_door` (a signed tarball in `plugins/`).
-# rlib: REQUIRED for `cargo test` to emit the cdylib artifact the conformance test loads (a
-# cdylib-only package builds a trivial test harness and never produces the .so/.dylib).
+# cdylib: the DROPPED-IN image, exporting `busbar_plugin` (a signed tarball in `plugins/`), the one place
+# that symbol is emitted. rlib: so a test can name this crate.
 crate-type = ["cdylib", "rlib"]
 
-[features]
-# THE DROPPED-IN DOOR: `export_door!` emits the one C symbol `busbar_plugin_door`, and ONLY the
-# dropped-in cdylib may export it (compiled in = dropped in, one table: a busbar build that links
-# this crate as a row, alone or beside others, must carry no door symbol, or two doors in one
-# binary multiply define it under `lto = "fat"`). OFF by default; the dropped-in artifact is built
-# `cargo build --release -p busbar-export-prometheus-plugin --features dropped-in`, and `cargo test` names this crate
-# below with it on so the cdylib the conformance test opens carries the door.
-dropped-in = []
-
 [dependencies]
-# THE LOGIC, same repo: its `door::door` is the door this image exports.
+# THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-export-prometheus = { path = "../export-prometheus" }
-busbar-contract = { workspace = true }
+busbar-plugin-abi = { workspace = true }
 
-[dev-dependencies]
-# The conformance test opens this crate's own cdylib WITH its dropped-in door on (see `[features]`).
-busbar-export-prometheus-plugin = { path = ".", features = ["dropped-in"] }
-# The plugin test facade (SDK-SAFE-TEST-HOST): the conformance tests load the built cdylib and the
-# linked door through the loader's own admit path and drive both through the one dispatcher, with no
-# `unsafe` — dev-only, never in the shipped artifact. Same pinned rev as the logic crate's
-# busbar-contract, so one busbar source resolves.
-busbar-plugin-test = { workspace = true }
-# The loader dispatch that the tests not yet ported (check, one_instance, recorder, serve, conformance) still import.
-busbar-plugin-loader = { workspace = true, features = ["test-support"] }
-serde_json = { workspace = true }
-zeroize = { workspace = true }
-
-# The facade's `Host::new` takes the contract's test caller binding (`test_caller_binding()`), which
-# only `test-seal` gives and which the facade may not turn on itself (core's test_seal_is_dev_only).
-busbar-contract = { workspace = true, features = ["test-seal"] }
 [lints]
 workspace = true
 
 [package.metadata.busbar.test-artifacts]
-cdylib = ["BUSBAR_TEST_EXPORT_PROMETHEUS_CDYLIB", "BUSBAR_TEST_PROMETHEUS_CDYLIB"]
+cdylib = ["BUSBAR_PLUGIN_CDYLIB"]

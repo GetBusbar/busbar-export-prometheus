@@ -74,7 +74,7 @@ fn metric_and_label_names_keep_existing_sanitization() {
 
 #[test]
 fn raw_metric_text_is_encoded_once_by_the_owner() {
-    use busbar_contract::abi::sdk::{MetricFamily, MetricSample};
+    use crate::testmodel::{MetricFamily, MetricSample};
     let families = [MetricFamily {
         name: "work.items".into(),
         kind: "counter".into(),
@@ -94,7 +94,7 @@ fn raw_metric_text_is_encoded_once_by_the_owner() {
 
 #[test]
 fn wire_series_order_is_owned_by_the_exporter() {
-    use busbar_contract::abi::sdk::{MetricFamily, MetricSample};
+    use crate::testmodel::{MetricFamily, MetricSample};
     let family = MetricFamily {
         name: "order".into(),
         kind: "counter".into(),
@@ -119,7 +119,7 @@ fn wire_series_order_is_owned_by_the_exporter() {
 
 #[test]
 fn normalized_family_names_share_one_header_without_losing_raw_series() {
-    use busbar_contract::abi::sdk::{MetricFamily, MetricSample};
+    use crate::testmodel::{MetricFamily, MetricSample};
     let families: Vec<_> = [("work.items", "a", "2"), ("work-items", "b", "3")]
         .into_iter()
         .map(|(name, label, value)| MetricFamily {

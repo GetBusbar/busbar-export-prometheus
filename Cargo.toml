@@ -5,8 +5,8 @@
 #
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: export` plugin
-# (crate `busbar-export-prometheus-plugin`). Its runtime busbar dependency is busbar-contract; busbar-plugin-test
-# (the safe test host facade) is dev-only for ordinary linked and dropped-in tests. All Git dependencies on
+# (crate `busbar-export-prometheus-plugin`). Its runtime busbar dependency is busbar-plugin-abi; busbar-plugin-test
+# (the safe test host facade) is its only dev-dependency on busbar. All Git dependencies on
 # GetBusbar/busbar at the pin in `.busbar-ref`; no sibling-checkout path dependency ships in any manifest.
 #
 # THIRD-PARTY VERSIONS ARE THE FLEET'S, NOT THIS REPO'S. The table below is busbar's own root
@@ -59,9 +59,8 @@ large_futures = "deny"
 
 [workspace.dependencies]
 foldhash = "0.2"
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "dee8d92de9979c35756184bf5b430ebf5d9c3c16" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "dee8d92de9979c35756184bf5b430ebf5d9c3c16" }
-busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "dee8d92de9979c35756184bf5b430ebf5d9c3c16" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "171557250641acd373c51a997e745d5e5bd189e2" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "171557250641acd373c51a997e745d5e5bd189e2" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"

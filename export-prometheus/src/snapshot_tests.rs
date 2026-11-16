@@ -80,7 +80,10 @@ fn the_metrics_scope_orders_by_kind_then_name_and_closes_each_family_with_a_blan
         FAMILY_COUNTER,
         "requests_total",
         Some("requests served"),
-        &[value(7.0, &[("route", b"b")]), value(3.0, &[("route", b"a")])],
+        &[
+            value(7.0, &[("route", b"b")]),
+            value(3.0, &[("route", b"a")]),
+        ],
     );
     assert_eq!(
         text(SCOPE_METRICS, &snap),
@@ -159,7 +162,13 @@ fn the_hooks_scope_keeps_identifiers_and_the_handed_sample_order_and_writes_no_b
         None,
         &[value(2.0, &[("hook", b"b")]), value(1.0, &[("hook", b"a")])],
     );
-    family(&mut snap, FAMILY_GAUGE, "busbar_hook_up", None, &[value(1.0, &[])]);
+    family(
+        &mut snap,
+        FAMILY_GAUGE,
+        "busbar_hook_up",
+        None,
+        &[value(1.0, &[])],
+    );
     assert_eq!(
         text(SCOPE_HOOKS, &snap),
         "# TYPE busbar_hook_up gauge\n\
@@ -221,7 +230,13 @@ fn numbers_are_spelled_as_a_prometheus_scrape_reads_them() {
 #[test]
 fn a_label_value_that_is_not_utf8_reads_with_the_replacement_character() {
     let mut snap = Reply::new();
-    family(&mut snap, FAMILY_GAUGE, "g", None, &[value(1.0, &[("k", b"a\xffb")])]);
+    family(
+        &mut snap,
+        FAMILY_GAUGE,
+        "g",
+        None,
+        &[value(1.0, &[("k", b"a\xffb")])],
+    );
     assert_eq!(
         text(SCOPE_HOOKS, &snap),
         "# TYPE g gauge\ng{k=\"a\u{fffd}b\"} 1\n"
@@ -269,4 +284,64 @@ fn a_family_without_a_name_is_refused_invalid() {
     .unwrap();
     let err = render(SCOPE_METRICS, snap.as_bytes()).expect_err("no M_NAME");
     assert_eq!(err.code(), R_INVALID);
+}
+
+mod custody {
+    //! A private label value never reaches the allocator unwiped: every block freed while `render` runs, the
+    //! escaped and the lossy copies and the answer's own buffer included, is searched for a canary.
+
+    use busbar_plugin_test::Watch;
+
+    use super::*;
+
+    #[global_allocator]
+    static WATCH: Watch = Watch::new();
+
+    const CANARY: &[u8] = b"export_prometheus_private_canary";
+
+    /// How many blocks freed while rendering still held the canary.
+    fn leaked(scope: u32, prefix: &[u8]) -> usize {
+        let owner = value_with(prefix);
+        let mut snap = Reply::new();
+        family(
+            &mut snap,
+            FAMILY_COUNTER,
+            "private_total",
+            Some("private help"),
+            &[value(1.0, &[("owner", owner.as_slice())])],
+        );
+        let freed = WATCH.armed_here(CANARY, || {
+            let body = render(scope, snap.as_bytes()).expect("renders");
+            assert!(
+                body.as_bytes().windows(CANARY.len()).any(|w| w == CANARY),
+                "the canary is in the exposition"
+            );
+        });
+        freed.blocks_containing_canary
+    }
+
+    fn value_with(prefix: &[u8]) -> Vec<u8> {
+        [prefix, CANARY].concat()
+    }
+
+    #[test]
+    fn a_borrowed_value_is_never_copied_unwiped() {
+        for scope in [SCOPE_METRICS, SCOPE_HOOKS] {
+            assert_eq!(leaked(scope, b"plain-"), 0, "scope {scope}");
+        }
+    }
+
+    #[test]
+    fn an_escaped_copy_is_wiped_before_it_is_freed() {
+        for scope in [SCOPE_METRICS, SCOPE_HOOKS] {
+            assert_eq!(leaked(scope, b"quote\"-"), 0, "scope {scope}");
+        }
+    }
+
+    #[test]
+    fn a_lossy_copy_is_wiped_before_it_is_freed() {
+        for scope in [SCOPE_METRICS, SCOPE_HOOKS] {
+            assert_eq!(leaked(scope, b"\xff-"), 0, "scope {scope}");
+        }
+    }
 }

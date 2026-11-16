@@ -7,7 +7,7 @@
 //! and the rendering reserved at exactly its size.
 
 use crate::reference_render;
-use busbar_contract::abi::sdk::{MetricFamily, MetricSample};
+use crate::testmodel::{MetricFamily, MetricSample};
 
 fn sample(name: &str, labels: &[(&str, &str)], value: &str) -> MetricSample {
     MetricSample {

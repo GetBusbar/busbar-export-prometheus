@@ -6,9 +6,9 @@
 //! ordered by reference, each family's series grouped through a map of label sets. The engine is
 //! held byte-for-byte to it by `crate::exposition_tests`.
 
+use crate::custody::SecureString;
 use crate::encoding;
-use busbar_contract::abi::sdk::{MetricFamily, MetricSample};
-use busbar_contract::secure::SecureString;
+use crate::testmodel::{MetricFamily, MetricSample};
 use std::fmt::Write as _;
 
 /// Reserve the complete rendering before copying any private label. String growth must never

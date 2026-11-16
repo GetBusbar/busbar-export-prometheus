@@ -2,10 +2,10 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! Prometheus owns metric identifier normalization and text escaping.
-use busbar_contract::secure::SecureString;
+use crate::custody::SecureString;
 
 #[cfg(test)]
-use busbar_contract::abi::sdk::{MetricFamily, MetricSample};
+use crate::testmodel::{MetricFamily, MetricSample};
 #[cfg(test)]
 use zeroize::Zeroize;
 
