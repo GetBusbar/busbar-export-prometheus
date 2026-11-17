@@ -36,15 +36,22 @@ const ZERO_RETENTION: &str =
      the recording cost. Name a positive retention window in seconds, or remove the instance to \
      turn metrics off";
 
-/// serde_json's words for `e` without its trailing ` at line L column C`: the refusal is one line the host
-/// prefixes with the instance, and the position in a bag the operator never typed as one document says
-/// nothing.
-fn words(e: &serde_json::Error) -> String {
+/// serde's words for `e`, without the ` at line L column C` and input fragment sonic-rs appends: the
+/// refusal is one line the host prefixes with the instance, the position in a bag the operator never
+/// typed as one document says nothing, and the fragment would echo the bag.
+fn words(e: &sonic_rs::Error) -> String {
     let text = e.to_string();
-    match text.rfind(" at line ") {
-        Some(at) if text[at..].contains(" column ") => text[..at].to_owned(),
-        _ => text,
+    if e.line() == 0 {
+        return text;
     }
+    let position = format!(" at line {} column {}", e.line(), e.column());
+    text.match_indices(&position)
+        .map(|(at, _)| at)
+        .find(|&at| {
+            let rest = &text[at + position.len()..];
+            rest.is_empty() || rest.starts_with("\n\n\t")
+        })
+        .map_or_else(|| text.clone(), |at| text[..at].to_owned())
 }
 
 /// What the sink keeps of its settings.
@@ -71,7 +78,7 @@ pub struct Read {
 /// REFUSED `R_CONFIG`, one line: `settings: <serde's words>` for a malformed bag, the zero-retention
 /// words for a window that retains nothing (omitting the instance is how collection is turned off).
 pub fn bag(bytes: &[u8]) -> Result<Read, Fail> {
-    let bag: Bag = serde_json::from_slice(bytes)
+    let bag: Bag = sonic_rs::from_slice(bytes)
         .map_err(|e| Fail::refused_because(R_CONFIG, format!("settings: {}", words(&e))))?;
     if bag.buffer_seconds == 0 {
         return Err(Fail::refused_because(R_CONFIG, ZERO_RETENTION));
