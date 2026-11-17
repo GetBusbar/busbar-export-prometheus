@@ -293,7 +293,6 @@ dependencies = [
  "jsonschema",
  "metrics-exporter-prometheus",
  "serde",
- "serde_json",
  "sonic-rs",
 ]
 
