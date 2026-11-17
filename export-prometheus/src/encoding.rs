@@ -2,12 +2,12 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! Prometheus owns metric identifier normalization and text escaping.
+#[cfg(test)]
+use crate::custody::wipe;
 use crate::custody::SecureString;
 
 #[cfg(test)]
 use crate::testmodel::{MetricFamily, MetricSample};
-#[cfg(test)]
-use zeroize::Zeroize;
 
 pub(super) fn sanitized(s: &str, colon: bool) -> String {
     let ok = |i: usize, c: char| {
@@ -44,13 +44,18 @@ pub(super) struct Encoded(pub(super) Vec<MetricFamily>);
 impl Drop for Encoded {
     fn drop(&mut self) {
         for family in &mut self.0 {
-            family.name.zeroize();
-            family.kind.zeroize();
-            family.help.zeroize();
+            wipe(&mut family.name);
+            wipe(&mut family.kind);
+            if let Some(help) = &mut family.help {
+                wipe(help);
+            }
             for sample in &mut family.samples {
-                sample.name.zeroize();
-                sample.labels.zeroize();
-                sample.value.zeroize();
+                wipe(&mut sample.name);
+                for (key, value) in &mut sample.labels {
+                    wipe(key);
+                    wipe(value);
+                }
+                wipe(&mut sample.value);
             }
         }
     }

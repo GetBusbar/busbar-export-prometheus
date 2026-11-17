@@ -22,7 +22,6 @@ busbar-plugin-abi = { workspace = true }
 # its refusals read exactly as the configuration's own settings errors always have.
 serde = { workspace = true }
 serde_json = { workspace = true }
-zeroize = { workspace = true }
 
 [dev-dependencies]
 # The fleet map hasher, seeded by the hash-order determinism test.
