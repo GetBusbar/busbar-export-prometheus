@@ -1,34 +1,47 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Wiping custody for the texts the request-path modules copy out of a snapshot. The wipes live
-//! here, outside the request-path marker, so the marked modules name no `zeroize` item: they open
-//! a buffer, hand a copied text back, and what is wiped, and how, is decided in this one place.
+//! Wiping custody for the texts the request-path modules copy out of a snapshot. Every copy is
+//! owned by the ABI's shared wiping buffer (`busbar_plugin_abi::secure::SecureVec`), the one wiping
+//! owner a plugin names: the marked modules open a buffer and hand a copied text back, and what is
+//! wiped is decided in this one place.
 
 use std::borrow::Cow;
 
-use zeroize::Zeroize;
+use busbar_plugin_abi::secure::SecureVec;
 
-/// A text buffer that is wiped, whole capacity included, when it drops. A buffer is reserved at its
-/// final size, so a write never grows it and a growth never frees an unwiped prefix.
-pub(crate) struct SecureString(String);
+/// A text buffer over the ABI's shared wiping buffer, which wipes it when it drops. A buffer is
+/// reserved at its final size, so a write never grows it and a growth never frees an unwiped prefix.
+/// Only `&str` and `char` are written, so its bytes are always UTF-8.
+pub(crate) struct SecureString(SecureVec);
 
 impl SecureString {
     #[cfg(test)]
-    pub(crate) const fn new() -> Self {
-        Self(String::new())
+    pub(crate) fn new() -> Self {
+        Self(SecureVec::new())
     }
 
+    /// Aborts on allocation failure, as `String::with_capacity` does.
     pub(crate) fn with_capacity(n: usize) -> Self {
-        Self(String::with_capacity(n))
+        Self(SecureVec::with_capacity(n).expect("metric text allocation"))
     }
 
     pub(crate) fn push_str(&mut self, s: &str) {
-        self.0.push_str(s);
+        self.0.extend_from_slice(s.as_bytes());
     }
 
     pub(crate) fn push(&mut self, c: char) {
-        self.0.push(c);
+        self.push_str(c.encode_utf8(&mut [0; 4]));
+    }
+
+    /// The bytes written.
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The text's UTF-8 bytes.
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        self.0.as_slice()
     }
 
     #[cfg(test)]
@@ -36,22 +49,17 @@ impl SecureString {
         self.0.capacity()
     }
 
-    /// The text, taken out: the buffer left behind is empty, and the text is the caller's to wipe.
-    pub(crate) fn into_string(mut self) -> String {
-        std::mem::take(&mut self.0)
+    /// The text, taken out without a copy: it is the caller's to wipe ([`cow`]).
+    pub(crate) fn into_string(self) -> String {
+        String::from_utf8(self.0.into_vec()).expect("only text is written")
     }
 }
 
+#[cfg(test)]
 impl std::ops::Deref for SecureString {
     type Target = str;
     fn deref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl Drop for SecureString {
-    fn drop(&mut self) {
-        self.0.zeroize();
+        std::str::from_utf8(self.as_bytes()).expect("only text is written")
     }
 }
 
@@ -73,7 +81,7 @@ pub(crate) fn lossy(bytes: &[u8]) -> Option<String> {
 /// Wipe a text a view copied; a borrowed text stays its owner's to wipe.
 pub(crate) fn cow(text: &mut Cow<'_, str>) {
     if let Cow::Owned(s) = text {
-        s.zeroize();
+        wipe(s);
     }
 }
 
@@ -84,4 +92,10 @@ impl std::fmt::Write for SecureString {
         self.push_str(s);
         Ok(())
     }
+}
+
+/// Hand an owned text to the ABI's shared wiping buffer, which adopts it without a copy and wipes
+/// it as it drops; `text` is left empty.
+pub(crate) fn wipe(text: &mut String) {
+    drop(SecureVec::from(std::mem::take(text).into_bytes()));
 }
