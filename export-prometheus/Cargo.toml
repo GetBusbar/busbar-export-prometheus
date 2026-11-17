@@ -21,9 +21,11 @@ busbar-plugin-abi = { workspace = true }
 # The settings shape this sink validates (`buffer_seconds`, `key_gauge_limit`) is parsed with serde so
 # its refusals read exactly as the configuration's own settings errors always have.
 serde = { workspace = true }
-serde_json = { workspace = true }
+sonic-rs = { workspace = true }
 
 [dev-dependencies]
+# Test-only: `jsonschema` takes serde_json values.
+serde_json = { workspace = true }
 # The fleet map hasher, seeded by the hash-order determinism test.
 foldhash = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }

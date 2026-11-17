@@ -294,6 +294,7 @@ dependencies = [
  "metrics-exporter-prometheus",
  "serde",
  "serde_json",
+ "sonic-rs",
 ]
 
 [[package]]
