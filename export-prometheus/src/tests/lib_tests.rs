@@ -61,21 +61,21 @@ fn private_renderings_reserve_the_whole_exposition_before_copying_labels() {
 /// `settings: <serde's words>` (the host names the instance).
 #[test]
 fn its_settings_refusals_are_the_configurations_words() {
-    let check = |v: serde_json::Value| {
-        crate::migrate::bag(v.to_string().as_bytes())
+    let check = |bag: &[u8]| {
+        crate::migrate::bag(bag)
             .err()
             .map(|fail| fail.text().to_string())
             .into_iter()
             .collect::<Vec<_>>()
     };
-    assert!(check(serde_json::json!({ "buffer_seconds": 60 })).is_empty());
-    assert!(check(serde_json::json!({ "buffer_seconds": 60, "key_gauge_limit": 5 })).is_empty());
+    assert!(check(br#"{"buffer_seconds":60}"#).is_empty());
+    assert!(check(br#"{"buffer_seconds":60,"key_gauge_limit":5}"#).is_empty());
     assert_eq!(
-        check(serde_json::json!({})),
+        check(b"{}"),
         vec!["settings: missing field `buffer_seconds`".to_string()]
     );
     assert_eq!(
-        check(serde_json::json!({ "buffer_seconds": 60, "buffer": 1 })),
+        check(br#"{"buffer":1,"buffer_seconds":60}"#),
         vec![
             "settings: unknown field `buffer`, expected `buffer_seconds` or \
              `key_gauge_limit`"
@@ -83,7 +83,7 @@ fn its_settings_refusals_are_the_configurations_words() {
         ]
     );
     assert_eq!(
-        check(serde_json::json!({ "buffer_seconds": 0 })),
+        check(br#"{"buffer_seconds":0}"#),
         vec![
             "the `module: prometheus` export instance sets settings.buffer_seconds: 0, which \
              retains no observations — every scrape would report empty quantiles while still paying \
@@ -93,7 +93,7 @@ fn its_settings_refusals_are_the_configurations_words() {
         ]
     );
     assert_eq!(
-        check(serde_json::json!({ "buffer_seconds": "60" })),
+        check(br#"{"buffer_seconds":"60"}"#),
         vec!["settings: invalid type: string \"60\", expected u64".to_string()]
     );
 }
@@ -402,35 +402,26 @@ fn hook_families_render_in_the_1_5_5_hook_layout() {
 
 #[test]
 fn published_settings_schema_matches_the_operator_parser() {
-    let schema: serde_json::Value = serde_json::from_str(crate::SETTINGS_SCHEMA).unwrap();
-    assert_eq!(schema["required"], serde_json::json!(["buffer_seconds"]));
+    let schema = settings_profile::json(crate::SETTINGS_SCHEMA.as_bytes());
+    assert_eq!(
+        schema["required"],
+        settings_profile::json(br#"["buffer_seconds"]"#)
+    );
     assert_eq!(schema["additionalProperties"], false);
     assert_eq!(schema["properties"]["buffer_seconds"]["minimum"], 1);
     assert_eq!(schema["properties"]["key_gauge_limit"]["default"], 2000);
     for (value, accepted) in [
-        (serde_json::json!({"buffer_seconds": 1}), true),
-        (
-            serde_json::json!({"buffer_seconds": 60, "key_gauge_limit": 2000}),
-            true,
-        ),
-        (
-            serde_json::json!({"buffer_seconds": 60, "key_gauge_limit": 0}),
-            true,
-        ),
-        (serde_json::json!({}), false),
-        (serde_json::json!({"buffer_seconds": 0}), false),
-        (serde_json::json!({"buffer_seconds": "60"}), false),
-        (
-            serde_json::json!({"buffer_seconds": 60, "key_gauge_limit": -1}),
-            false,
-        ),
-        (
-            serde_json::json!({"buffer_seconds": 60, "unknown": 1}),
-            false,
-        ),
+        (r#"{"buffer_seconds":1}"#, true),
+        (r#"{"buffer_seconds":60,"key_gauge_limit":2000}"#, true),
+        (r#"{"buffer_seconds":60,"key_gauge_limit":0}"#, true),
+        ("{}", false),
+        (r#"{"buffer_seconds":0}"#, false),
+        (r#"{"buffer_seconds":"60"}"#, false),
+        (r#"{"buffer_seconds":60,"key_gauge_limit":-1}"#, false),
+        (r#"{"buffer_seconds":60,"unknown":1}"#, false),
     ] {
         assert_eq!(
-            crate::migrate::bag(&serde_json::to_vec(&value).unwrap()).is_ok(),
+            crate::migrate::bag(value.as_bytes()).is_ok(),
             accepted,
             "{value}"
         );
@@ -460,9 +451,9 @@ fn a_gauge_with_le_labelled_series_renders_identically_from_both_input_orders() 
 
 #[test]
 fn settings_schema_integer_tokens_match_native_parser() {
-    let schema: serde_json::Value = serde_json::from_str(crate::SETTINGS_SCHEMA).unwrap();
+    let schema = settings_profile::json(crate::SETTINGS_SCHEMA.as_bytes());
     let profile = settings_profile::validator(&schema).unwrap();
-    let standard = jsonschema::validator_for(&schema).unwrap();
+    let standard = settings_profile::standard(&schema).unwrap();
     assert_eq!(schema["x-busbar-settings-profile"], "integer-token-v1");
     for (pointer, template, integer, kind) in [
         (
