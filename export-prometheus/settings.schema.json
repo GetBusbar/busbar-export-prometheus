@@ -12,6 +12,7 @@
       "maximum": 18446744073709551615,
       "description": "Retention window of the rolling quantile summary, in seconds.",
       "x-busbar-public": true,
+      "x-busbar-recorder": "retention_seconds",
       "x-busbar-integer-token": "unsigned"
     },
     "key_gauge_limit": {
@@ -21,6 +22,7 @@
       "default": 2000,
       "description": "Maximum per-key gauge series emitted by the host on each scrape.",
       "x-busbar-public": true,
+      "x-busbar-recorder": "key_gauge_limit",
       "x-busbar-integer-token": "unsigned"
     }
   },

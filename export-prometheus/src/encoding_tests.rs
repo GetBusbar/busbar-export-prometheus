@@ -1,7 +1,34 @@
 // SPDX-License-Identifier: Apache-2.0
 // Protocol tests transferred from the core recorder to the owning exporter.
-use super::encoding::{escaped, sanitized};
+use busbar_plugin_abi::secure::SecureVec;
 use metrics_exporter_prometheus::formatting as reference;
+
+use super::encoding::{identifier, text, HELP, LABEL};
+
+/// What the exposition writes for `s`: what `spell` appended, or `s` itself when it wrote nothing.
+fn spelled(s: &str, spell: impl FnOnce(&mut SecureVec, &[u8]) -> bool) -> String {
+    let mut out = SecureVec::new();
+    let written = spell(&mut out, s.as_bytes());
+    assert_eq!(written, !out.is_empty(), "wrote nothing yet answered true");
+    let bytes = if written {
+        out.as_slice()
+    } else {
+        s.as_bytes()
+    };
+    String::from_utf8(bytes.to_vec()).expect("text")
+}
+
+/// `s` as a metric name (`colon`) or a label key.
+pub(crate) fn sanitized(s: &str, colon: bool) -> String {
+    spelled(s, |out, bytes| identifier(out, bytes, colon))
+}
+
+/// `s` as a label value (`quotes`) or a help text.
+pub(crate) fn escaped(s: &str, quotes: bool) -> String {
+    spelled(s, |out, bytes| {
+        text(out, bytes, if quotes { LABEL } else { HELP })
+    })
+}
 
 // Decode the protocol grammar independently of either exporter sanitizer. Family label values
 // are already escaped; a Prometheus text consumer must recover the original recorder identity.
@@ -70,71 +97,4 @@ fn metric_and_label_names_keep_existing_sanitization() {
             "{s:?}"
         );
     }
-}
-
-#[test]
-fn raw_metric_text_is_encoded_once_by_the_owner() {
-    use crate::testmodel::{MetricFamily, MetricSample};
-    let families = [MetricFamily {
-        name: "work.items".into(),
-        kind: "counter".into(),
-        help: Some("raw\nhelp\\text".into()),
-        samples: vec![MetricSample {
-            name: "work.items".into(),
-            labels: vec![("9key".into(), "a\"b\\c\nd".into())],
-            value: "3".into(),
-        }],
-    }];
-    assert_eq!(crate::render(&families), "# HELP work_items raw\\nhelp\\\\text\n# TYPE work_items counter\nwork_items{_key=\"a\\\"b\\\\c\\nd\"} 3\n\n");
-    assert_eq!(
-        families[0].samples[0].labels[0].1, "a\"b\\c\nd",
-        "the lent raw input is unchanged"
-    );
-}
-
-#[test]
-fn wire_series_order_is_owned_by_the_exporter() {
-    use crate::testmodel::{MetricFamily, MetricSample};
-    let family = MetricFamily {
-        name: "order".into(),
-        kind: "counter".into(),
-        help: None,
-        samples: [("\n", "19"), ("\"", "17"), ("\\", "31"), ("\\\\", "23")]
-            .into_iter()
-            .map(|(label, value)| MetricSample {
-                name: "order".into(),
-                labels: vec![("identity".into(), label.into())],
-                value: value.into(),
-            })
-            .collect(),
-    };
-    let text = crate::render(&[family]);
-    let values: Vec<_> = text
-        .lines()
-        .filter(|line| line.starts_with("order{"))
-        .map(|line| line.rsplit_once(' ').unwrap().1)
-        .collect();
-    assert_eq!(values, ["17", "31", "23", "19"]);
-}
-
-#[test]
-fn normalized_family_names_share_one_header_without_losing_raw_series() {
-    use crate::testmodel::{MetricFamily, MetricSample};
-    let families: Vec<_> = [("work.items", "a", "2"), ("work-items", "b", "3")]
-        .into_iter()
-        .map(|(name, label, value)| MetricFamily {
-            name: name.into(),
-            kind: "counter".into(),
-            help: None,
-            samples: vec![MetricSample {
-                name: name.into(),
-                labels: vec![("source".into(), label.into())],
-                value: value.into(),
-            }],
-        })
-        .collect();
-    assert_eq!(
-        crate::render(&families),
-        "# TYPE work_items counter\nwork_items{source=\"a\"} 2\nwork_items{source=\"b\"} 3\n\n"
-    );
 }

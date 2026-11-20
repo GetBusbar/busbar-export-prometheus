@@ -3,530 +3,357 @@
 
 //! THE EXPOSITION ENGINE: one snapshot, viewed in place, rendered in one exactly-sized write.
 //!
-//! The snapshot's texts are BORROWED from the records core lent (`snapshot`); only a text that
-//! normalization, escaping or the sample's role changes is copied, and that copy is wiped when the
-//! view drops. Families, samples and labels live in three flat arenas sized exactly up front, the
-//! stable order is a list of indices, and the rendering is counted first, then written once into a
-//! buffer of exactly that size, so no private prefix is ever reallocated.
-use std::borrow::Cow;
-use std::cmp::Ordering;
+//! The snapshot's texts are lent by the records core handed over. A text the exposition spells
+//! differently (a normalized name, an escaped value, bytes that are not UTF-8) and every number is
+//! written once into the view's own buffer, which wipes itself when the view drops. Families,
+//! samples and labels live in three flat arenas sized exactly up front, the stable order is lists of
+//! indices, and the rendering is counted, then written once into a buffer of exactly that size.
 use std::ops::Range;
 
-use crate::encoding::{escaped, sanitized};
+use busbar_plugin_abi::export::{FAMILY_COUNTER, FAMILY_GAUGE, FAMILY_HISTOGRAM, FAMILY_SUMMARY};
+use busbar_plugin_abi::fail::failed::F_LIMIT;
+use busbar_plugin_abi::fail::Fail;
+use busbar_plugin_abi::secure::SecureVec;
 
-/// One family, viewed: its wire name and help, its kind word, its samples' range.
+use crate::encoding::{identifier, number, text, HELP, LABEL, VERBATIM};
+
+const TOO_LARGE: &str = "the rendered snapshot exceeds the export answer limit";
+
+/// How many of the last bounds written the view remembers.
+const BOUNDS: usize = 16;
+
+/// A text of the view: lent by the snapshot, or a range of the view's own buffer.
+#[derive(Clone, Copy)]
+enum Text<'a> {
+    Lent(&'a [u8]),
+    Held(usize, usize),
+}
+
 struct Family<'a> {
-    name: Cow<'a, str>,
-    kind: &'a str,
-    help: Option<Cow<'a, str>>,
+    kind: u32,
+    name: Text<'a>,
+    help: Option<Text<'a>>,
     samples: Range<usize>,
 }
 
-/// One sample, viewed: its wire name, its value as written, its labels' range.
-struct Sample<'a> {
-    name: Cow<'a, str>,
-    value: Cow<'a, str>,
+struct Sample {
+    /// What its role adds to its family's name: `_bucket`, `_sum`, `_count`, or nothing.
+    suffix: &'static str,
     labels: Range<usize>,
+    /// Its value, a range of the view's own buffer.
+    value: Range<usize>,
 }
 
-/// A snapshot viewed for rendering, every identifier normalized (when `names`) and every label
-/// value and help text escaped as the exposition spells them.
-///
-/// The orders both expositions render in are kept as the snapshot is filled, each entry placed
-/// where it belongs as it arrives (after every equal one, so equal entries keep the order
-/// handed), never sorted when rendering: the families in each exposition's order, and each
-/// family's samples in the order of their series.
+/// A family kind's word in `# TYPE`, its place in the host exposition's order (counters, gauges,
+/// distributions, then any other), and the label it sets aside from its series: a histogram's
+/// `le`, a summary's `quantile`. Other kinds (and a caller's own `quantile` on a histogram, `le`
+/// on a summary) key on every label.
+const fn kind(kind: u32) -> (&'static str, u8, Option<&'static [u8]>) {
+    match kind {
+        FAMILY_COUNTER => ("counter", 0, None),
+        FAMILY_GAUGE => ("gauge", 1, None),
+        FAMILY_HISTOGRAM => ("histogram", 2, Some(b"le")),
+        FAMILY_SUMMARY => ("summary", 2, Some(b"quantile")),
+        _ => ("untyped", 3, None),
+    }
+}
+
+/// A snapshot viewed for rendering, every text as the exposition spells it.
 pub(crate) struct Snapshot<'a> {
-    names: bool,
+    /// The host exposition (`/metrics`): identifiers normalized, families by kind then name,
+    /// families sharing a wire name one block, each block's series in order, a blank line closing
+    /// each block. Otherwise the hook exposition (`/metrics/hooks`): identifiers as handed,
+    /// families by name, each family's samples in the order handed, no blank line.
+    whole: bool,
     families: Vec<Family<'a>>,
-    samples: Vec<Sample<'a>>,
-    labels: Vec<(Cow<'a, str>, Cow<'a, str>)>,
-    /// The families in the host exposition's order ([`whole`]): by kind, name, then kind word.
-    by_kind: Vec<usize>,
-    /// The families in the hook exposition's order ([`hooks`]): by name.
-    by_name: Vec<usize>,
-    /// Laid out like `samples`: over each family's range, that family's samples by series.
-    series: Vec<usize>,
-    /// How many samples are placed in `series`: a sample is placed when its value is set (its
-    /// labels, its series, are then complete), or at the latest when the next sample or family
-    /// opens.
-    placed: usize,
-    /// The host exposition's blocks ([`whole`]), each over a range of `order`: the view's own
-    /// buffers, cleared and refilled by each plan, reserved on the first.
-    blocks: Vec<Block>,
-    /// The samples of `blocks`, block by block, each block's in its series order.
+    samples: Vec<Sample>,
+    labels: Vec<(Text<'a>, Text<'a>)>,
+    /// Every text the view wrote itself.
+    held: SecureVec,
+    /// The last bounds written, each with where `held` has its text; the next replaces the oldest
+    /// of them, `written` counting them.
+    bounds: [Option<(u64, (usize, usize))>; BOUNDS],
+    written: usize,
+    /// The families in the exposition's order, each placed as it is added.
+    ranked: Vec<usize>,
+    /// The host exposition's samples, block by block, each block's in the order of their series.
     order: Vec<usize>,
-    /// The scratch [`whole`] merges a block's families' samples in, reused across blocks.
-    merged: Vec<usize>,
 }
 
-/// Wipe a text this view copied; a borrowed text stays its owner's to wipe.
-fn wipe(text: &mut Cow<'_, str>) {
-    crate::custody::cow(text);
+/// Where the rendering goes: its size counted, then its bytes written.
+trait Sink {
+    fn put(&mut self, bytes: &[u8]);
 }
 
-impl Drop for Snapshot<'_> {
-    fn drop(&mut self) {
-        for f in &mut self.families {
-            wipe(&mut f.name);
-            if let Some(help) = &mut f.help {
-                wipe(help);
-            }
-        }
-        for s in &mut self.samples {
-            wipe(&mut s.name);
-            wipe(&mut s.value);
-        }
-        for (k, v) in &mut self.labels {
-            wipe(k);
-            wipe(v);
-        }
+struct Count(usize);
+
+impl Sink for Count {
+    fn put(&mut self, bytes: &[u8]) {
+        self.0 = self
+            .0
+            .checked_add(bytes.len())
+            .expect("metric rendering size overflow");
     }
 }
 
-/// Whether [`sanitized`] would hand `s` back unchanged: every byte ASCII and legal where it
-/// stands (a non-ASCII character is always replaced, so an ASCII-only check is exact).
-fn clean_name(s: &str, colon: bool) -> bool {
-    let legal = |b: u8| b.is_ascii_alphabetic() || b == b'_' || (colon && b == b':');
-    match s.as_bytes().split_first() {
-        None => true,
-        Some((&first, rest)) => {
-            legal(first) && rest.iter().all(|&b| legal(b) || b.is_ascii_digit())
-        }
-    }
-}
+/// The rest of the answer's buffer, filled from its start.
+struct Fill<'b>(&'b mut [u8]);
 
-/// Whether [`escaped`] would hand `s` back unchanged: no byte it escapes.
-fn clean_text(s: &str, quotes: bool) -> bool {
-    !s.bytes()
-        .any(|b| b == b'\n' || b == b'\\' || (quotes && b == b'"'))
-}
-
-/// `text` as the exposition spells a name: unchanged (borrowed) when already legal.
-fn name<'a>(mut text: Cow<'a, str>, normalize: bool, colon: bool) -> Cow<'a, str> {
-    if !normalize || clean_name(&text, colon) {
-        return text;
+impl Sink for Fill<'_> {
+    fn put(&mut self, bytes: &[u8]) {
+        let (next, rest) = std::mem::take(&mut self.0).split_at_mut(bytes.len());
+        next.copy_from_slice(bytes);
+        self.0 = rest;
     }
-    let out = sanitized(&text, colon);
-    wipe(&mut text);
-    Cow::Owned(out)
-}
-
-/// `text` as the exposition spells a label value (`quotes`) or a help text.
-fn text<'a>(mut text: Cow<'a, str>, quotes: bool) -> Cow<'a, str> {
-    if clean_text(&text, quotes) {
-        return text;
-    }
-    let out = escaped(&text, quotes);
-    wipe(&mut text);
-    Cow::Owned(out)
 }
 
 impl<'a> Snapshot<'a> {
-    /// An empty view sized for `families`, `samples` and `labels` in total; identifiers are
-    /// normalized when `names` (the host exposition), kept as handed otherwise (hooks).
+    /// An empty view of the host exposition (`whole`) or the hook exposition, sized for `families`,
+    /// `samples` and `labels` in total.
     pub(crate) fn with_capacity(
-        names: bool,
+        whole: bool,
         families: usize,
         samples: usize,
         labels: usize,
     ) -> Self {
         Self {
-            names,
+            whole,
             families: Vec::with_capacity(families),
             samples: Vec::with_capacity(samples),
             labels: Vec::with_capacity(labels),
-            by_kind: Vec::with_capacity(families),
-            by_name: Vec::with_capacity(families),
-            series: Vec::with_capacity(samples),
-            placed: 0,
-            blocks: Vec::new(),
-            order: Vec::new(),
-            merged: Vec::new(),
+            held: SecureVec::new(),
+            bounds: [None; BOUNDS],
+            written: 0,
+            ranked: Vec::with_capacity(families),
+            order: Vec::with_capacity(if whole { samples } else { 0 }),
         }
     }
 
-    /// Open the next family; the samples added after it are its own.
-    pub(crate) fn family(&mut self, raw: Cow<'a, str>, kind: &'a str, help: Option<Cow<'a, str>>) {
-        self.place();
-        let at = self.samples.len();
-        let name = name(raw, self.names, true);
-        let index = self.families.len();
-        // After every family that orders before it or equal to it: equal families keep the order
-        // handed.
-        let fams = &self.families;
-        let rank = kind_rank(kind);
-        let kind_at = self.by_kind.partition_point(|&f| {
-            let f = &fams[f];
-            kind_rank(f.kind)
-                .cmp(&rank)
-                .then_with(|| f.name.as_ref().cmp(name.as_ref()))
-                .then_with(|| f.kind.cmp(kind))
-                != Ordering::Greater
-        });
-        let name_at = self
-            .by_name
-            .partition_point(|&f| fams[f].name.as_ref() <= name.as_ref());
-        self.by_kind.insert(kind_at, index);
-        self.by_name.insert(name_at, index);
-        self.families.push(Family {
-            name,
-            kind,
-            help: help.map(|h| text(h, false)),
-            samples: at..at,
-        });
-    }
-
-    /// How samples `a` and `b` of a family of `kind` order by their series: their labels, the one
-    /// the kind sets aside ([`aside`]) left out.
-    fn series_cmp(&self, a: usize, b: usize, kind: &str) -> Ordering {
-        let aside = aside(kind);
-        let series = |s: usize| {
-            self.labels_of(&self.samples[s])
-                .iter()
-                .filter(move |(k, _)| Some(k.as_ref()) != aside)
-                .map(|(k, v)| (k.as_ref(), v.as_ref()))
-        };
-        series(a).cmp(series(b))
-    }
-
-    /// Place every sample not yet placed among its family's samples, after every one whose series
-    /// orders before it or equal to it: equal series keep the order handed.
-    fn place(&mut self) {
-        while self.placed < self.samples.len() {
-            let s = self.placed;
-            let at = match self.families.last() {
-                Some(f) if f.samples.contains(&s) => {
-                    let start = f.samples.start;
-                    start
-                        + self.series[start..s].partition_point(|&o| {
-                            self.series_cmp(o, s, f.kind) != Ordering::Greater
-                        })
-                }
-                // A sample before any family is no family's: it keeps its place, and is never
-                // rendered.
-                _ => s,
-            };
-            self.series.push(s);
-            self.series[at..].rotate_right(1);
-            self.placed += 1;
+    fn get(&self, text: Text<'a>) -> &[u8] {
+        match text {
+            Text::Lent(bytes) => bytes,
+            Text::Held(from, to) => &self.held.as_slice()[from..to],
         }
     }
 
-    /// Open the next sample of the last family (its value is set by [`Self::value`]).
-    pub(crate) fn sample(&mut self, raw: Cow<'a, str>) {
-        self.place();
-        let at = self.labels.len();
-        let name = name(raw, self.names, true);
-        self.samples.push(Sample {
-            name,
-            value: Cow::Borrowed(""),
-            labels: at..at,
-        });
-        if let Some(f) = self.families.last_mut() {
-            f.samples.end = self.samples.len();
-        }
-    }
-
-    /// The next label of the last sample.
-    pub(crate) fn label(&mut self, key: Cow<'a, str>, value: Cow<'a, str>) {
-        let key = name(key, self.names, false);
-        let value = text(value, true);
-        self.labels.push((key, value));
-        if let Some(s) = self.samples.last_mut() {
-            s.labels.end = self.labels.len();
-        }
-    }
-
-    /// The last sample's value, as written; its labels are then complete, and it is placed among
-    /// its family's samples by its series.
-    pub(crate) fn value(&mut self, value: Cow<'a, str>) {
-        if let Some(s) = self.samples.last_mut() {
-            let mut old = std::mem::replace(&mut s.value, value);
-            wipe(&mut old);
-        }
-        self.place();
-    }
-
-    fn labels_of(&self, s: &Sample<'a>) -> &[(Cow<'a, str>, Cow<'a, str>)] {
-        &self.labels[s.labels.clone()]
-    }
-}
-
-/// Where the rendering goes: an owned buffer, or the host's buffer.
-pub(crate) trait Sink {
-    fn put(&mut self, s: &str);
-}
-
-/// The exact rendered size.
-struct Count(usize);
-
-impl Count {
-    fn add(&mut self, n: usize) {
-        self.0 = self
-            .0
-            .checked_add(n)
-            .expect("metric rendering size overflow");
-    }
-}
-
-impl Sink for crate::custody::SecureString {
-    fn put(&mut self, s: &str) {
-        self.push_str(s);
-    }
-}
-
-/// One family block of the host exposition: the family whose header it writes, and its samples,
-/// as a range of [`Snapshot::order`].
-struct Block {
-    header: usize,
-    samples: Range<usize>,
-}
-
-/// A block's samples, in the order the exposition writes them: the hook exposition's as handed
-/// (a family's own range), the host exposition's as [`whole`] ordered them.
-enum Rows<'s> {
-    Handed(Range<usize>),
-    Ordered(std::slice::Iter<'s, usize>),
-}
-
-impl Iterator for Rows<'_> {
-    type Item = usize;
-    fn next(&mut self) -> Option<usize> {
-        match self {
-            Self::Handed(range) => range.next(),
-            Self::Ordered(order) => order.next().copied(),
-        }
-    }
-}
-
-impl<'a> Snapshot<'a> {
-    /// Every block of the exposition in order, handed to `each` with its header family and its
-    /// samples: the host exposition's ([`whole`]) from the view's plan buffers, the hook
-    /// exposition's ([`hooks`]) straight off the name order.
-    fn each_block<'s>(&'s self, whole: bool, mut each: impl FnMut(&'s Family<'a>, Rows<'s>)) {
-        if whole {
-            for block in &self.blocks {
-                each(
-                    &self.families[block.header],
-                    Rows::Ordered(self.order[block.samples.clone()].iter()),
-                );
-            }
+    /// `bytes` as `spell` writes them, lent as they are when it writes nothing.
+    fn spelled(
+        &mut self,
+        bytes: &'a [u8],
+        spell: impl FnOnce(&mut SecureVec, &[u8]) -> bool,
+    ) -> Text<'a> {
+        let from = self.held.len();
+        if spell(&mut self.held, bytes) {
+            Text::Held(from, self.held.len())
         } else {
-            for &f in &self.by_name {
-                let family = &self.families[f];
-                each(family, Rows::Handed(family.samples.clone()));
+            Text::Lent(bytes)
+        }
+    }
+
+    /// The next label of the sample being added.
+    pub(crate) fn label(&mut self, key: &'a str, value: &'a [u8]) {
+        let whole = self.whole;
+        let key = self.spelled(key.as_bytes(), |out, bytes| {
+            whole && identifier(out, bytes, false)
+        });
+        let value = self.spelled(value, |out, bytes| text(out, bytes, LABEL));
+        self.labels.push((key, value));
+    }
+
+    /// The label a sample's role writes after its own: a bucket's `le`, a quantile's `quantile`.
+    /// A bound written a moment ago is not written again: every series of a histogram repeats the
+    /// same few.
+    pub(crate) fn bound(&mut self, key: &'static str, bound: f64) {
+        let bits = bound.to_bits();
+        let known = self.bounds.iter().flatten().find(|(b, _)| *b == bits);
+        let value = if let Some(&(_, value)) = known {
+            value
+        } else {
+            let from = self.held.len();
+            number(&mut self.held, bound);
+            let value = (from, self.held.len());
+            self.bounds[self.written % BOUNDS] = Some((bits, value));
+            self.written += 1;
+            value
+        };
+        let key = Text::Lent(key.as_bytes());
+        self.labels.push((key, Text::Held(value.0, value.1)));
+    }
+
+    /// A sample over the labels added since the last one; `suffix` is what its role adds to its
+    /// family's name.
+    pub(crate) fn sample(&mut self, suffix: &'static str, value: f64) {
+        let labels = self.samples.last().map_or(0, |s| s.labels.end)..self.labels.len();
+        let from = self.held.len();
+        number(&mut self.held, value);
+        self.samples.push(Sample {
+            suffix,
+            labels,
+            value: from..self.held.len(),
+        });
+    }
+
+    /// A family over the samples added since the last one, placed in the exposition's order after
+    /// every family that orders before it or equal to it: equal families keep the order handed. An
+    /// empty help is no help (core writes one for every family).
+    pub(crate) fn family(&mut self, kind: u32, name: &'a [u8], help: Option<&'a [u8]>) {
+        let whole = self.whole;
+        let name = self.spelled(name, |out, bytes| {
+            if whole {
+                identifier(out, bytes, true)
+            } else {
+                text(out, bytes, VERBATIM)
             }
+        });
+        let help = help
+            .filter(|help| !help.is_empty())
+            .map(|help| self.spelled(help, |out, bytes| text(out, bytes, HELP)));
+        let samples = self.families.last().map_or(0, |f| f.samples.end)..self.samples.len();
+        let index = self.families.len();
+        self.families.push(Family {
+            kind,
+            name,
+            help,
+            samples,
+        });
+        let rank = self.rank(index);
+        let at = self.ranked.partition_point(|&f| self.rank(f) <= rank);
+        self.ranked.insert(at, index);
+    }
+
+    /// Where family `f` orders: in the host exposition by kind, name, then kind word; in the hook
+    /// exposition by name.
+    fn rank(&self, f: usize) -> (u8, &[u8], &'static str) {
+        let family = &self.families[f];
+        let name = self.get(family.name);
+        match kind(family.kind) {
+            (word, rank, _) if self.whole => (rank, name, word),
+            _ => (0, name, ""),
         }
     }
-}
 
-/// The rendering's stable order over a [`Snapshot`]: the host exposition's (its blocks laid out in
-/// the view's own buffers) or the hook exposition's.
-pub(crate) struct Plan<'s, 'a> {
-    snapshot: &'s Snapshot<'a>,
-    /// The host exposition ([`whole`]): its blocks, and a blank line closing each.
-    whole: bool,
-}
-
-/// A family kind's place in the stable order: counters, then gauges, then distributions
-/// (histogram and summary), then anything else.
-fn kind_rank(kind: &str) -> u8 {
-    match kind {
-        "counter" => 0,
-        "gauge" => 1,
-        "histogram" | "summary" => 2,
-        _ => 3,
-    }
-}
-
-/// The label a family's kind sets aside from its series: a histogram's `le`, a summary's
-/// `quantile`. Other kinds (and a user's own `quantile` on a histogram, `le` on a summary) key
-/// on the full label set.
-fn aside(kind: &str) -> Option<&'static str> {
-    match kind {
-        "histogram" => Some("le"),
-        "summary" => Some("quantile"),
-        _ => None,
-    }
-}
-
-/// The host exposition's order: families grouped by KIND — every counter, then every gauge,
-/// then every histogram/summary (a distribution), then any other — and by name within a kind's
-/// group; families that share a wire name and kind (normalization can give distinct raw names
-/// the same wire name) write ONE header (the first with a help, else the first) over all their
-/// samples; and each block's series by their labels (a histogram's `le`, a summary's
-/// `quantile` set aside), duplicates and equal series kept in the order handed.
-///
-/// Both orders were kept as the snapshot filled ([`Snapshot`]): the families are read in it, and
-/// a block's families' samples, each family's already in series order, are merged. The blocks and
-/// their order are laid out in the view's own buffers, cleared first.
-pub(crate) fn whole<'s, 'a>(snapshot: &'s mut Snapshot<'a>) -> Plan<'s, 'a> {
-    debug_assert_eq!(
-        snapshot.placed,
-        snapshot.samples.len(),
-        "every sample placed"
-    );
-    let mut blocks = std::mem::take(&mut snapshot.blocks);
-    let mut order = std::mem::take(&mut snapshot.order);
-    let mut merged = std::mem::take(&mut snapshot.merged);
-    blocks.clear();
-    order.clear();
-    blocks.reserve(snapshot.by_kind.len());
-    order.reserve(snapshot.samples.len());
-    let view: &Snapshot<'a> = snapshot;
-    let families = &view.families;
-    let ranked = &view.by_kind;
-    let mut start = 0;
-    while start < ranked.len() {
-        let first = &families[ranked[start]];
-        let mut end = start + 1;
-        while end < ranked.len()
-            && families[ranked[end]].name == first.name
-            && families[ranked[end]].kind == first.kind
-        {
-            end += 1;
-        }
-        let group = &ranked[start..end];
-        let header = group
+    /// The series of sample `s`: its labels as written, the one named `aside` left out.
+    fn series<'s>(
+        &'s self,
+        s: usize,
+        aside: Option<&'static [u8]>,
+    ) -> impl Iterator<Item = (&'s [u8], &'s [u8])> {
+        self.labels[self.samples[s].labels.clone()]
             .iter()
-            .copied()
-            .find(|&f| families[f].help.is_some())
-            .unwrap_or(group[0]);
-        let from = order.len();
-        for &f in group {
-            let run = &view.series[families[f].samples.clone()];
-            if order.len() == from {
-                order.extend_from_slice(run);
-                continue;
-            }
-            // The group's families are in the order handed, so every sample already merged was
-            // handed before this family's: on an equal series it goes first.
-            merged.clear();
-            merged.reserve(order.len() - from + run.len());
-            let (mut i, mut j) = (from, 0);
-            while i < order.len() && j < run.len() {
-                if view.series_cmp(run[j], order[i], first.kind) == Ordering::Less {
-                    merged.push(run[j]);
-                    j += 1;
-                } else {
-                    merged.push(order[i]);
-                    i += 1;
-                }
-            }
-            merged.extend_from_slice(&order[i..]);
-            merged.extend_from_slice(&run[j..]);
-            order.truncate(from);
-            order.extend_from_slice(&merged);
+            .map(|&(key, value)| (self.get(key), self.get(value)))
+            .filter(move |&(key, _)| Some(key) != aside)
+    }
+
+    /// Every block of the exposition in order, handed to `each` as its families and its samples.
+    /// In the host exposition the families sharing a wire name and kind are one block (distinct
+    /// raw names can normalize to one), its samples a range of `order`; in the hook exposition
+    /// each family is its own block, its samples its own, as handed.
+    fn blocks<'s>(&'s self, mut each: impl FnMut(&'s [usize], Range<usize>)) {
+        let mut rest = self.ranked.as_slice();
+        let mut placed = 0;
+        while let Some(&first) = rest.first() {
+            let rank = self.rank(first);
+            let (group, others) = rest.split_at(if self.whole {
+                rest.iter().take_while(|&&f| self.rank(f) == rank).count()
+            } else {
+                1
+            });
+            let rows = if self.whole {
+                let samples: usize = group.iter().map(|&f| self.families[f].samples.len()).sum();
+                placed..placed + samples
+            } else {
+                self.families[first].samples.clone()
+            };
+            placed = rows.end;
+            each(group, rows);
+            rest = others;
         }
-        blocks.push(Block {
-            header,
-            samples: from..order.len(),
-        });
-        start = end;
-    }
-    snapshot.blocks = blocks;
-    snapshot.order = order;
-    snapshot.merged = merged;
-    Plan {
-        snapshot,
-        whole: true,
-    }
-}
-
-/// The hook exposition's order: families by name, each family's samples in the order handed, no
-/// blank line between families. Both are the view's already: nothing is laid out.
-pub(crate) fn hooks<'s, 'a>(snapshot: &'s mut Snapshot<'a>) -> Plan<'s, 'a> {
-    Plan {
-        snapshot,
-        whole: false,
-    }
-}
-
-impl Plan<'_, '_> {
-    /// The rendering into `out`: per block `# HELP` (when present), `# TYPE`, the samples, and a
-    /// blank line when the exposition closes families with one.
-    pub(crate) fn write(&self, out: &mut impl Sink) {
-        let snap = self.snapshot;
-        let blank_line = self.whole;
-        snap.each_block(self.whole, |f, rows| {
-            if let Some(help) = &f.help {
-                out.put("# HELP ");
-                out.put(&f.name);
-                out.put(" ");
-                out.put(help);
-                out.put("\n");
-            }
-            out.put("# TYPE ");
-            out.put(&f.name);
-            out.put(" ");
-            out.put(f.kind);
-            out.put("\n");
-            for s in rows {
-                let s = &snap.samples[s];
-                out.put(&s.name);
-                let labels = snap.labels_of(s);
-                if !labels.is_empty() {
-                    out.put("{");
-                    for (i, (k, v)) in labels.iter().enumerate() {
-                        if i > 0 {
-                            out.put(",");
-                        }
-                        out.put(k);
-                        out.put("=\"");
-                        out.put(v);
-                        out.put("\"");
-                    }
-                    out.put("}");
-                }
-                out.put(" ");
-                out.put(&s.value);
-                out.put("\n");
-            }
-            if blank_line {
-                out.put("\n");
-            }
-        });
     }
 
-    /// The rendering's exact size in bytes: what [`Self::write`] writes, counted per line rather
-    /// than per piece (held to it by the exactly-sized buffers every rendering asserts).
-    pub(crate) fn len(&self) -> usize {
-        let snap = self.snapshot;
-        let blank_line = self.whole;
-        let mut n = Count(0);
-        snap.each_block(self.whole, |f, rows| {
-            if let Some(help) = &f.help {
-                // `# HELP ` name ` ` help `\n`
-                n.add(9);
-                n.add(f.name.len());
-                n.add(help.len());
-            }
-            // `# TYPE ` name ` ` kind `\n`
-            n.add(9);
-            n.add(f.name.len());
-            n.add(f.kind.len());
-            for s in rows {
-                let s = &snap.samples[s];
-                // name ` ` value `\n`
-                n.add(2);
-                n.add(s.name.len());
-                n.add(s.value.len());
-                let labels = snap.labels_of(s);
-                if !labels.is_empty() {
-                    // `{` `}`, a `,` between labels, and per label k `=\"` v `\"`
-                    n.add(1 + labels.len());
-                    for (k, v) in labels {
-                        n.add(3);
-                        n.add(k.len());
-                        n.add(v.len());
-                    }
+    /// Lay out the host exposition's samples: each block's, family by family as handed, each
+    /// placed after every one whose series orders before it or equal to it, so duplicates and
+    /// equal series keep the order handed. A run of one series (a histogram's buckets, sum and
+    /// count) is placed whole.
+    fn place(&mut self) {
+        let mut order = std::mem::take(&mut self.order);
+        self.blocks(|group, rows| {
+            let aside = kind(self.families[group[0]].kind).2;
+            for &f in group {
+                let mut rest = self.families[f].samples.clone();
+                while let Some(s) = rest.next() {
+                    let same = |&n: &usize| self.series(n, aside).eq(self.series(s, aside));
+                    let run = s..s + 1 + rest.clone().take_while(same).count();
+                    let before = |&o: &usize| self.series(o, aside).le(self.series(s, aside));
+                    let at = rows.start + order[rows.start..].partition_point(before);
+                    rest.start = run.end;
+                    order.splice(at..at, run);
                 }
             }
-            if blank_line {
-                n.add(1);
+        });
+        self.order = order;
+    }
+
+    /// The rendering into `out`: per block `# HELP` (the first of its families that has one),
+    /// `# TYPE`, the samples, and a blank line when the exposition closes blocks with one.
+    fn write(&self, out: &mut impl Sink) {
+        self.blocks(|group, rows| {
+            let helped = group.iter().find(|&&f| self.families[f].help.is_some());
+            let family = &self.families[*helped.unwrap_or(&group[0])];
+            let name = self.get(family.name);
+            if let Some(help) = family.help {
+                out.put(b"# HELP ");
+                out.put(name);
+                out.put(b" ");
+                out.put(self.get(help));
+                out.put(b"\n");
+            }
+            out.put(b"# TYPE ");
+            out.put(name);
+            out.put(b" ");
+            out.put(kind(family.kind).0.as_bytes());
+            out.put(b"\n");
+            for row in rows {
+                let sample = &self.samples[if self.whole { self.order[row] } else { row }];
+                out.put(name);
+                out.put(sample.suffix.as_bytes());
+                let labels = &self.labels[sample.labels.clone()];
+                for (i, &(key, value)) in labels.iter().enumerate() {
+                    out.put(if i == 0 { b"{" } else { b"," });
+                    out.put(self.get(key));
+                    out.put(b"=\"");
+                    out.put(self.get(value));
+                    out.put(b"\"");
+                }
+                if !labels.is_empty() {
+                    out.put(b"}");
+                }
+                out.put(b" ");
+                out.put(&self.held.as_slice()[sample.value.clone()]);
+                out.put(b"\n");
+            }
+            if self.whole {
+                out.put(b"\n");
             }
         });
-        n.0
+    }
+
+    /// The exposition, in a buffer of exactly its size.
+    ///
+    /// # Errors
+    /// FAILED `F_LIMIT` when it is larger than `limit` bytes; no buffer is allocated for it then.
+    pub(crate) fn render(mut self, limit: usize) -> Result<SecureVec, Fail> {
+        if self.whole {
+            self.place();
+        }
+        let mut size = Count(0);
+        self.write(&mut size);
+        if size.0 > limit {
+            return Err(Fail::failed_because(F_LIMIT, TOO_LARGE));
+        }
+        let mut out = SecureVec::zeroed(size.0);
+        let mut rest = Fill(&mut out);
+        self.write(&mut rest);
+        debug_assert!(rest.0.is_empty(), "the rendering is the size counted");
+        Ok(out)
     }
 }

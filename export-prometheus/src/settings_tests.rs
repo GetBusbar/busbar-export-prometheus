@@ -1,31 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The settings bag and its migration (IF §47, round 31): `open` and `check` accept every shape the plugin
-//! ever read, hand back the canonical bag only when it converted one, and refuse what it cannot read.
+//! The settings bag: `open` and `check` accept the one shape this sink ever read and refuse what
+//! they cannot read, in the configuration's own words; the schema the sink publishes accepts what
+//! its parser accepts.
+
+#[path = "../../testing/settings/integer_token.rs"]
+mod settings_profile;
 
 use busbar_plugin_abi::fail::refused::R_CONFIG;
 
-use crate::migrate::bag;
+use crate::settings::check;
 
 #[test]
-fn the_current_shape_is_canonical_and_asks_for_no_write_back() {
-    let read = bag(br#"{"buffer_seconds":60,"key_gauge_limit":50}"#).expect("current shape");
-    assert_eq!(read.settings.buffer_seconds, 60);
-    assert_eq!(read.settings.key_gauge_limit, 50);
-    assert!(read.canonical.is_none(), "nothing was converted");
-}
-
-#[test]
-fn key_gauge_limit_defaults_to_two_thousand() {
-    let read = bag(br#"{"buffer_seconds":1}"#).expect("buffer_seconds alone");
-    assert_eq!(read.settings.key_gauge_limit, 2000);
-    assert!(read.canonical.is_none());
+fn the_current_shape_is_accepted_with_or_without_the_optional_setting() {
+    check(br#"{"buffer_seconds":60,"key_gauge_limit":50}"#).expect("current shape");
+    check(br#"{"buffer_seconds":1}"#).expect("buffer_seconds alone");
 }
 
 #[test]
 fn a_zero_retention_window_is_refused_in_the_words_the_configuration_always_used() {
-    let err = bag(br#"{"buffer_seconds":0}"#).expect_err("zero retention");
+    let err = check(br#"{"buffer_seconds":0}"#).expect_err("zero retention");
     assert_eq!(err.code(), R_CONFIG);
     assert!(
         err.text().contains("settings.buffer_seconds: 0"),
@@ -37,7 +32,7 @@ fn a_zero_retention_window_is_refused_in_the_words_the_configuration_always_used
 
 #[test]
 fn an_unknown_setting_is_refused_and_named() {
-    let err = bag(br#"{"buffer_seconds":60,"bogus":1}"#).expect_err("unknown field");
+    let err = check(br#"{"buffer_seconds":60,"bogus":1}"#).expect_err("unknown field");
     assert_eq!(err.code(), R_CONFIG);
     assert!(err.text().starts_with("settings: "), "{}", err.text());
     assert!(err.text().contains("bogus"), "{}", err.text());
@@ -45,13 +40,139 @@ fn an_unknown_setting_is_refused_and_named() {
 
 #[test]
 fn a_missing_retention_window_is_refused_and_named() {
-    let err = bag(br#"{}"#).expect_err("buffer_seconds is required");
+    let err = check(br#"{}"#).expect_err("buffer_seconds is required");
     assert_eq!(err.code(), R_CONFIG);
     assert!(err.text().contains("buffer_seconds"), "{}", err.text());
 }
 
 #[test]
 fn bytes_that_are_not_json_are_refused() {
-    let err = bag(b"buffer_seconds: 60").expect_err("not JSON");
+    let err = check(b"buffer_seconds: 60").expect_err("not JSON");
     assert_eq!(err.code(), R_CONFIG);
+}
+
+/// The refusals read as the configuration's own settings errors always have — one line each,
+/// `settings: <serde's words>` (the host names the instance).
+#[test]
+fn its_settings_refusals_are_the_configurations_words() {
+    let refusal = |bag: &[u8]| {
+        check(bag)
+            .err()
+            .map(|fail| fail.text().to_string())
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    assert!(refusal(br#"{"buffer_seconds":60}"#).is_empty());
+    assert!(refusal(br#"{"buffer_seconds":60,"key_gauge_limit":5}"#).is_empty());
+    assert_eq!(
+        refusal(b"{}"),
+        vec!["settings: missing field `buffer_seconds`".to_string()]
+    );
+    assert_eq!(
+        refusal(br#"{"buffer":1,"buffer_seconds":60}"#),
+        vec![
+            "settings: unknown field `buffer`, expected `buffer_seconds` or \
+             `key_gauge_limit`"
+                .to_string()
+        ]
+    );
+    assert_eq!(
+        refusal(br#"{"buffer_seconds":0}"#),
+        vec![
+            "the `module: prometheus` export instance sets settings.buffer_seconds: 0, which \
+             retains no observations — every scrape would report empty quantiles while still paying \
+             the recording cost. Name a positive retention window in seconds, or remove the \
+             instance to turn metrics off"
+                .to_string()
+        ]
+    );
+    assert_eq!(
+        refusal(br#"{"buffer_seconds":"60"}"#),
+        vec!["settings: invalid type: string \"60\", expected u64".to_string()]
+    );
+}
+
+#[test]
+fn published_settings_schema_matches_the_operator_parser() {
+    let schema = settings_profile::json(crate::SETTINGS_SCHEMA.as_bytes());
+    assert_eq!(
+        schema["required"],
+        settings_profile::json(br#"["buffer_seconds"]"#)
+    );
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(schema["properties"]["buffer_seconds"]["minimum"], 1);
+    assert_eq!(schema["properties"]["key_gauge_limit"]["default"], 2000);
+    for (value, accepted) in [
+        (r#"{"buffer_seconds":1}"#, true),
+        (r#"{"buffer_seconds":60,"key_gauge_limit":2000}"#, true),
+        (r#"{"buffer_seconds":60,"key_gauge_limit":0}"#, true),
+        ("{}", false),
+        (r#"{"buffer_seconds":0}"#, false),
+        (r#"{"buffer_seconds":"60"}"#, false),
+        (r#"{"buffer_seconds":60,"key_gauge_limit":-1}"#, false),
+        (r#"{"buffer_seconds":60,"unknown":1}"#, false),
+    ] {
+        assert_eq!(check(value.as_bytes()).is_ok(), accepted, "{value}");
+    }
+}
+
+#[test]
+fn settings_schema_integer_tokens_match_native_parser() {
+    let schema = settings_profile::json(crate::SETTINGS_SCHEMA.as_bytes());
+    let profile = settings_profile::validator(&schema).unwrap();
+    let standard = settings_profile::standard(&schema).unwrap();
+    assert_eq!(schema["x-busbar-settings-profile"], "integer-token-v1");
+    for (pointer, template, integer, kind) in [
+        (
+            r#"/properties/buffer_seconds"#,
+            r#"{"buffer_seconds":TOKEN}"#,
+            "1",
+            "unsigned",
+        ),
+        (
+            r#"/properties/key_gauge_limit"#,
+            r#"{"buffer_seconds":60,"key_gauge_limit":TOKEN}"#,
+            "1",
+            "unsigned",
+        ),
+    ] {
+        assert_eq!(
+            schema.pointer(pointer).unwrap()["x-busbar-integer-token"],
+            kind
+        );
+        for (token, accepted) in [
+            (integer.to_string(), true),
+            (format!("{integer}.0"), false),
+            (format!("{integer}e0"), false),
+            (format!("{integer}E+0"), false),
+        ] {
+            let text = template.replace("TOKEN", &token);
+            let value = settings_profile::instance(text.as_bytes()).unwrap();
+            assert!(
+                standard.is_valid(&value),
+                "standard mathematical integer: {text}"
+            );
+            assert_eq!(profile.is_valid(&value), accepted, "profile: {text}");
+            assert_eq!(check(text.as_bytes()).is_ok(), accepted, "native: {text}");
+        }
+        // Do not infer signed negative-zero behavior from a regular expression:
+        // the profile must agree with the actual lifecycle parser.
+        for token in [
+            "null",
+            "0",
+            "-0",
+            "-0.0",
+            "0e0",
+            "-1",
+            "18446744073709551616",
+        ] {
+            let text = template.replace("TOKEN", token);
+            let value = settings_profile::instance(text.as_bytes()).unwrap();
+            assert_eq!(
+                profile.is_valid(&value),
+                check(text.as_bytes()).is_ok(),
+                "native sign/range: {text}"
+            );
+        }
+    }
 }

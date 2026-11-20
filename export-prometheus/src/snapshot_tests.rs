@@ -1,302 +1,125 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! `render` over the records core builds (IF §8.5): one M_FAMILY per family (FamilyRec, then nested M_NAME,
-//! M_HELP and M_SAMPLE*), each M_SAMPLE a SampleRec then nested M_LABEL pairs. The sample's name is never on the
-//! wire: the plugin spells it from the family's name and the sample's role.
+//! `render` over the records core builds (IF §8.5): what it refuses, and what it does with memory
+//! (every copy of a private text wiped, a handful of blocks a scrape, no buffer for an answer that
+//! cannot be given). The exposition's bytes are pinned in `crate::scrape_tests`.
 
 use busbar_plugin_abi::export::{
-    tag, FamilyRec, SampleRec, FAMILY_COUNTER, FAMILY_GAUGE, FAMILY_HISTOGRAM, FAMILY_SUMMARY,
-    SAMPLE_BUCKET, SAMPLE_COUNT, SAMPLE_QUANTILE, SAMPLE_SUM, SAMPLE_VALUE, SCOPE_HOOKS,
-    SCOPE_METRICS,
+    tag, FamilyRec, SampleRec, FAMILY_COUNTER, FAMILY_GAUGE, FAMILY_HISTOGRAM, SAMPLE_BUCKET,
+    SAMPLE_COUNT, SAMPLE_SUM, SAMPLE_VALUE, SCOPE_HOOKS, SCOPE_METRICS,
 };
-use busbar_plugin_abi::fail::refused::{R_INVALID, R_UNSUPPORTED};
+use busbar_plugin_abi::fail::failed::F_LIMIT;
+use busbar_plugin_abi::fail::refused::R_INVALID;
 use busbar_plugin_abi::records::{Reply, Writer};
 
 use crate::snapshot::render;
+use crate::testmodel::{family, records, value, Family, Sample};
 
-/// One sample as core would hand it.
-struct S<'a> {
-    role: u32,
-    value: f64,
-    bound: f64,
-    labels: &'a [(&'a str, &'a [u8])],
-}
-
-fn value<'a>(value: f64, labels: &'a [(&'a str, &'a [u8])]) -> S<'a> {
-    S {
-        role: SAMPLE_VALUE,
-        value,
-        bound: f64::NAN,
-        labels,
-    }
-}
-
-fn part<'a>(role: u32, value: f64, bound: f64, labels: &'a [(&'a str, &'a [u8])]) -> S<'a> {
-    S {
-        role,
-        value,
-        bound,
-        labels,
-    }
-}
-
-fn family(w: &mut Reply, kind: u32, name: &str, help: Option<&str>, samples: &[S<'_>]) {
-    let mut tail = Reply::new();
-    tail.put_text(tag::M_NAME, name).unwrap();
-    if let Some(help) = help {
-        tail.put_text(tag::M_HELP, help).unwrap();
-    }
-    for s in samples {
-        let mut labels = Reply::new();
-        for (k, v) in s.labels {
-            labels.put_pair(tag::M_LABEL, k, v).unwrap();
-        }
-        let rec = SampleRec {
-            value: s.value,
-            bound: s.bound,
-            ts_ms: 0,
-            role: s.role,
-            _r: 0,
-        };
-        tail.put_pod_tail(tag::M_SAMPLE, &rec, labels.as_bytes())
-            .unwrap();
-    }
-    w.put_pod_tail(tag::M_FAMILY, &FamilyRec { kind, _r: 0 }, tail.as_bytes())
-        .unwrap();
-}
-
-fn text(scope: u32, snapshot: &Reply) -> String {
-    let body = render(scope, snapshot.as_bytes()).expect("the snapshot renders");
-    String::from_utf8(body.as_bytes().to_vec()).unwrap()
-}
-
-#[test]
-fn the_metrics_scope_orders_by_kind_then_name_and_closes_each_family_with_a_blank_line() {
-    let mut snap = Reply::new();
-    family(&mut snap, FAMILY_GAUGE, "up", None, &[value(1.0, &[])]);
-    family(
-        &mut snap,
-        FAMILY_COUNTER,
-        "requests_total",
-        Some("requests served"),
-        &[
-            value(7.0, &[("route", b"b")]),
-            value(3.0, &[("route", b"a")]),
-        ],
-    );
-    assert_eq!(
-        text(SCOPE_METRICS, &snap),
-        "# HELP requests_total requests served\n\
-         # TYPE requests_total counter\n\
-         requests_total{route=\"a\"} 3\n\
-         requests_total{route=\"b\"} 7\n\
-         \n\
-         # TYPE up gauge\n\
-         up 1\n\
-         \n"
-    );
-}
-
-#[test]
-fn a_histogram_spells_its_bucket_sum_and_count_names_and_the_le_label() {
-    let l: &[(&str, &[u8])] = &[("route", b"a")];
-    let mut snap = Reply::new();
-    family(
-        &mut snap,
-        FAMILY_HISTOGRAM,
-        "latency_seconds",
-        Some("request latency"),
-        &[
-            part(SAMPLE_BUCKET, 1.0, 0.5, l),
-            part(SAMPLE_BUCKET, 3.0, f64::INFINITY, l),
-            part(SAMPLE_SUM, 1.5, f64::NAN, l),
-            part(SAMPLE_COUNT, 3.0, f64::NAN, l),
-        ],
-    );
-    assert_eq!(
-        text(SCOPE_METRICS, &snap),
-        "# HELP latency_seconds request latency\n\
-         # TYPE latency_seconds histogram\n\
-         latency_seconds_bucket{route=\"a\",le=\"0.5\"} 1\n\
-         latency_seconds_bucket{route=\"a\",le=\"+Inf\"} 3\n\
-         latency_seconds_sum{route=\"a\"} 1.5\n\
-         latency_seconds_count{route=\"a\"} 3\n\
-         \n"
-    );
-}
-
-#[test]
-fn a_summary_spells_its_quantile_label_and_keeps_the_family_name_for_quantiles() {
-    let mut snap = Reply::new();
-    family(
-        &mut snap,
-        FAMILY_SUMMARY,
-        "rt",
-        None,
-        &[
-            part(SAMPLE_QUANTILE, 0.25, 0.5, &[]),
-            part(SAMPLE_QUANTILE, 0.75, 0.99, &[]),
-            part(SAMPLE_SUM, 10.0, f64::NAN, &[]),
-            part(SAMPLE_COUNT, 4.0, f64::NAN, &[]),
-        ],
-    );
-    assert_eq!(
-        text(SCOPE_METRICS, &snap),
-        "# TYPE rt summary\n\
-         rt{quantile=\"0.5\"} 0.25\n\
-         rt{quantile=\"0.99\"} 0.75\n\
-         rt_sum 10\n\
-         rt_count 4\n\
-         \n"
-    );
-}
-
-#[test]
-fn the_hooks_scope_keeps_identifiers_and_the_handed_sample_order_and_writes_no_blank_line() {
-    let mut snap = Reply::new();
-    family(
-        &mut snap,
-        FAMILY_COUNTER,
-        "hook.calls",
-        None,
-        &[value(2.0, &[("hook", b"b")]), value(1.0, &[("hook", b"a")])],
-    );
-    family(
-        &mut snap,
-        FAMILY_GAUGE,
-        "busbar_hook_up",
-        None,
-        &[value(1.0, &[])],
-    );
-    assert_eq!(
-        text(SCOPE_HOOKS, &snap),
-        "# TYPE busbar_hook_up gauge\n\
-         busbar_hook_up 1\n\
-         # TYPE hook.calls counter\n\
-         hook.calls{hook=\"b\"} 2\n\
-         hook.calls{hook=\"a\"} 1\n"
-    );
-}
-
-#[test]
-fn the_metrics_scope_normalizes_identifiers_and_escapes_values() {
-    let mut snap = Reply::new();
-    family(
-        &mut snap,
-        FAMILY_COUNTER,
-        "a.b-c",
-        Some("two\nlines \\ slash"),
-        &[value(1.0, &[("k.x", b"q\"\\\nz")])],
-    );
-    assert_eq!(
-        text(SCOPE_METRICS, &snap),
-        "# HELP a_b_c two\\nlines \\\\ slash\n\
-         # TYPE a_b_c counter\n\
-         a_b_c{k_x=\"q\\\"\\\\\\nz\"} 1\n\
-         \n"
-    );
-}
-
-#[test]
-fn numbers_are_spelled_as_a_prometheus_scrape_reads_them() {
-    let mut snap = Reply::new();
-    family(
-        &mut snap,
-        FAMILY_GAUGE,
-        "g",
-        None,
-        &[
-            value(f64::NAN, &[("n", b"nan")]),
-            value(f64::INFINITY, &[("n", b"inf")]),
-            value(f64::NEG_INFINITY, &[("n", b"ninf")]),
-            value(0.1, &[("n", b"tenth")]),
-            value(-2.0, &[("n", b"neg")]),
-            value(1e21, &[("n", b"big")]),
-        ],
-    );
-    assert_eq!(
-        text(SCOPE_HOOKS, &snap),
-        "# TYPE g gauge\n\
-         g{n=\"nan\"} NaN\n\
-         g{n=\"inf\"} +Inf\n\
-         g{n=\"ninf\"} -Inf\n\
-         g{n=\"tenth\"} 0.1\n\
-         g{n=\"neg\"} -2\n\
-         g{n=\"big\"} 1000000000000000000000\n"
-    );
-}
-
-#[test]
-fn a_label_value_that_is_not_utf8_reads_with_the_replacement_character() {
-    let mut snap = Reply::new();
-    family(
-        &mut snap,
-        FAMILY_GAUGE,
-        "g",
-        None,
-        &[value(1.0, &[("k", b"a\xffb")])],
-    );
-    assert_eq!(
-        text(SCOPE_HOOKS, &snap),
-        "# TYPE g gauge\ng{k=\"a\u{fffd}b\"} 1\n"
-    );
-}
-
-#[test]
-fn an_empty_snapshot_renders_an_empty_body() {
-    assert_eq!(text(SCOPE_METRICS, &Reply::new()), "");
-}
-
-#[test]
-fn a_scope_this_sink_did_not_declare_is_refused() {
-    let Err(err) = render(9, Reply::new().as_bytes()) else {
-        panic!("scope 9 is not declared")
+/// The refusal of `snapshot`: its code and its words.
+fn refused(snapshot: &[u8]) -> (u32, String) {
+    let Err(err) = render(SCOPE_METRICS, snapshot) else {
+        panic!("the snapshot rendered")
     };
-    assert_eq!(err.code(), R_UNSUPPORTED);
+    (err.code(), err.text().to_string())
+}
+
+/// One family record of `kind` over `tail`, the nested records a test writes itself.
+fn family_of(tail: &Reply) -> Reply {
+    let mut snap = Reply::new();
+    let rec = FamilyRec {
+        kind: FAMILY_GAUGE,
+        _r: 0,
+    };
+    snap.put_pod_tail(tag::M_FAMILY, &rec, tail.as_bytes())
+        .unwrap();
+    snap
+}
+
+#[test]
+fn a_scope_this_sink_did_not_declare_answers_an_empty_body() {
+    let body = render(9, Reply::new().as_bytes()).expect("an undeclared scope is not an error");
+    assert!(body.as_slice().is_empty());
 }
 
 #[test]
 fn a_snapshot_that_is_not_one_family_record_per_family_is_refused_invalid() {
-    let mut snap = Reply::new();
-    snap.put_text(tag::M_NAME, "stray").unwrap();
-    let Err(err) = render(SCOPE_METRICS, snap.as_bytes()) else {
-        panic!("a stray record")
-    };
-    assert_eq!(err.code(), R_INVALID);
+    let mut stray = Reply::new();
+    stray.put_text(tag::M_NAME, "stray").unwrap();
+    assert_eq!(
+        refused(stray.as_bytes()),
+        (
+            R_INVALID,
+            "the metric snapshot holds a record that is not a family".to_string()
+        )
+    );
 
-    let mut snap = Reply::new();
-    family(&mut snap, FAMILY_GAUGE, "g", None, &[value(1.0, &[])]);
-    let cut = &snap.as_bytes()[..snap.len() - 8];
-    let Err(err) = render(SCOPE_METRICS, cut) else {
-        panic!("a truncated record")
-    };
-    assert_eq!(err.code(), R_INVALID);
+    let whole = records(&[family(FAMILY_GAUGE, "g", None, vec![value(1.0, &[])])]);
+    let cut = &whole.as_bytes()[..whole.len() - 8];
+    assert_eq!(refused(cut).0, R_INVALID, "a truncated record");
 }
 
 #[test]
-fn a_family_without_a_name_is_refused_invalid() {
+fn a_family_is_refused_invalid_for_what_it_may_not_hold_and_for_having_no_name() {
     let mut tail = Reply::new();
     tail.put_text(tag::M_HELP, "no name").unwrap();
-    let mut snap = Reply::new();
-    snap.put_pod_tail(
-        tag::M_FAMILY,
-        &FamilyRec {
-            kind: FAMILY_GAUGE,
-            _r: 0,
-        },
-        tail.as_bytes(),
-    )
-    .unwrap();
-    let Err(err) = render(SCOPE_METRICS, snap.as_bytes()) else {
-        panic!("no M_NAME")
+    assert_eq!(
+        refused(family_of(&tail).as_bytes()),
+        (R_INVALID, "a metric family has no name".to_string())
+    );
+
+    let mut tail = Reply::new();
+    tail.put_text(tag::M_NAME, "g").unwrap();
+    tail.put_pair(tag::M_LABEL, "k", b"v").unwrap();
+    assert_eq!(
+        refused(family_of(&tail).as_bytes()),
+        (
+            R_INVALID,
+            "a metric family holds a record that is not a name, help or sample".to_string()
+        )
+    );
+}
+
+#[test]
+fn a_sample_is_refused_invalid_for_what_it_may_not_hold_and_for_an_unknown_role() {
+    let sample = SampleRec {
+        value: 1.0,
+        bound: f64::NAN,
+        ts_ms: 0,
+        role: SAMPLE_VALUE,
+        _r: 0,
     };
-    assert_eq!(err.code(), R_INVALID);
+    let mut labels = Reply::new();
+    labels.put_text(tag::M_NAME, "not a label").unwrap();
+    let mut tail = Reply::new();
+    tail.put_text(tag::M_NAME, "g").unwrap();
+    tail.put_pod_tail(tag::M_SAMPLE, &sample, labels.as_bytes())
+        .unwrap();
+    assert_eq!(
+        refused(family_of(&tail).as_bytes()),
+        (
+            R_INVALID,
+            "a metric sample holds a record that is not a label".to_string()
+        )
+    );
+
+    let unknown = Sample {
+        role: 99,
+        ..value(1.0, &[])
+    };
+    assert_eq!(
+        refused(records(&[family(FAMILY_GAUGE, "g", None, vec![unknown])]).as_bytes()),
+        (
+            R_INVALID,
+            "a metric sample has a role this sink does not know".to_string()
+        )
+    );
 }
 
 mod custody {
-    //! A private label value never reaches the allocator unwiped: every block freed while `render` runs, the
-    //! escaped and the lossy copies and the answer's own buffer included, is searched for a canary.
+    //! A private text never reaches the allocator unwiped: every block freed while `render` runs, the
+    //! escaped, the normalized and the lossy copies and the answer's own buffer included, is searched
+    //! for a canary. The same allocator counts what a scrape allocates.
 
     use busbar_plugin_test::Watch;
 
@@ -307,49 +130,209 @@ mod custody {
 
     const CANARY: &[u8] = b"export_prometheus_private_canary";
 
-    /// How many blocks freed while rendering still held the canary.
-    fn leaked(scope: u32, prefix: &[u8]) -> usize {
-        let owner = value_with(prefix);
-        let mut snap = Reply::new();
-        family(
-            &mut snap,
-            FAMILY_COUNTER,
-            "private_total",
-            Some("private help"),
-            &[value(1.0, &[("owner", owner.as_slice())])],
-        );
+    /// How many blocks freed while rendering `families` still held the canary, which the
+    /// exposition must hold.
+    fn leaked(scope: u32, families: &[Family<'_>]) -> usize {
+        let snap = records(families);
         let freed = WATCH.armed_here(CANARY, || {
             let body = render(scope, snap.as_bytes()).expect("renders");
             assert!(
-                body.as_bytes().windows(CANARY.len()).any(|w| w == CANARY),
+                body.as_slice().windows(CANARY.len()).any(|w| w == CANARY),
                 "the canary is in the exposition"
             );
         });
         freed.blocks_containing_canary
     }
 
-    fn value_with(prefix: &[u8]) -> Vec<u8> {
-        [prefix, CANARY].concat()
+    /// A label value of `prefix` then the canary: never copied (plain), copied escaped (a quote),
+    /// copied lossily (not UTF-8).
+    fn label_leaked(scope: u32, prefix: &[u8]) -> usize {
+        let owner = [prefix, CANARY].concat();
+        let sample = Sample {
+            labels: vec![("owner", owner.as_slice())],
+            ..value(1.0, &[])
+        };
+        leaked(
+            scope,
+            &[family(
+                FAMILY_COUNTER,
+                "private_total",
+                Some("private help"),
+                vec![sample],
+            )],
+        )
     }
 
     #[test]
     fn a_borrowed_value_is_never_copied_unwiped() {
         for scope in [SCOPE_METRICS, SCOPE_HOOKS] {
-            assert_eq!(leaked(scope, b"plain-"), 0, "scope {scope}");
+            assert_eq!(label_leaked(scope, b"plain-"), 0, "scope {scope}");
         }
     }
 
     #[test]
     fn an_escaped_copy_is_wiped_before_it_is_freed() {
         for scope in [SCOPE_METRICS, SCOPE_HOOKS] {
-            assert_eq!(leaked(scope, b"quote\"-"), 0, "scope {scope}");
+            assert_eq!(label_leaked(scope, b"quote\"-"), 0, "scope {scope}");
         }
     }
 
     #[test]
     fn a_lossy_copy_is_wiped_before_it_is_freed() {
         for scope in [SCOPE_METRICS, SCOPE_HOOKS] {
-            assert_eq!(leaked(scope, b"\xff-"), 0, "scope {scope}");
+            assert_eq!(label_leaked(scope, b"\xff-"), 0, "scope {scope}");
+        }
+    }
+
+    /// A family name and help that are not UTF-8 are copied too (lossily; the name normalized on
+    /// `/metrics`), and every sample is written under that name.
+    #[test]
+    fn a_copied_family_name_and_help_are_wiped_before_they_are_freed() {
+        let text = [b"\xff".as_slice(), CANARY].concat();
+        let samples = || vec![value(1.0, &[]), value(2.0, &[("k", "v")])];
+        for scope in [SCOPE_METRICS, SCOPE_HOOKS] {
+            let families = [
+                Family {
+                    kind: FAMILY_HISTOGRAM,
+                    name: &text,
+                    help: None,
+                    samples: vec![Sample {
+                        role: SAMPLE_COUNT,
+                        ..value(1.0, &[])
+                    }],
+                },
+                Family {
+                    kind: FAMILY_GAUGE,
+                    name: b"g",
+                    help: Some(&text),
+                    samples: samples(),
+                },
+            ];
+            assert_eq!(leaked(scope, &families), 0, "scope {scope}");
+        }
+    }
+
+    /// An exposition larger than one answer (16 MiB) fails, and no buffer is allocated for it: 300
+    /// samples of a family whose name is 64 KiB render to 19 MiB.
+    #[test]
+    fn an_exposition_larger_than_one_answer_fails_before_its_buffer_is_allocated() {
+        let name = "n".repeat(64 << 10);
+        let samples = (0..300).map(|_| value(1.0, &[])).collect();
+        let snap = records(&[family(FAMILY_GAUGE, &name, None, samples)]);
+        for scope in [SCOPE_METRICS, SCOPE_HOOKS] {
+            let mut failed = None;
+            let freed = WATCH.armed_here(b"", || {
+                failed = render(scope, snap.as_bytes()).err();
+            });
+            let failed = failed.expect("larger than one answer");
+            assert_eq!(failed.code(), F_LIMIT);
+            assert_eq!(
+                failed.text(),
+                "the rendered snapshot exceeds the export answer limit"
+            );
+            assert!(
+                freed.largest_alloc < 1 << 20,
+                "scope {scope}: {} bytes allocated at once",
+                freed.largest_alloc
+            );
+        }
+    }
+
+    /// A recorder's worth of families (counters, gauges, histograms of twelve buckets), `series`
+    /// series each, handed in a scattered order as a hash-ordered recorder hands them.
+    fn recorder(series: usize) -> Reply {
+        const BOUNDS: [f64; 12] = [
+            0.005,
+            0.01,
+            0.025,
+            0.05,
+            0.1,
+            0.25,
+            0.5,
+            1.0,
+            2.5,
+            5.0,
+            10.0,
+            f64::INFINITY,
+        ];
+        fn sample(role: u32, value: f64, bound: f64, pool: &str) -> Sample<'_> {
+            Sample {
+                role,
+                value,
+                bound,
+                labels: vec![
+                    ("pool", pool.as_bytes()),
+                    ("label", b"alpha-one"),
+                    ("outcome", b"ok"),
+                ],
+            }
+        }
+        let pools: Vec<String> = (0..series)
+            .map(|i| format!("pool-{:03}", i * 7919 % series))
+            .collect();
+        let names: Vec<String> = (0..12).map(|i| format!("busbar_family_{i:02}")).collect();
+        let kinds = [FAMILY_COUNTER, FAMILY_GAUGE, FAMILY_HISTOGRAM];
+        let families: Vec<Family<'_>> = names
+            .iter()
+            .zip(kinds.iter().cycle())
+            .map(|(name, &kind)| {
+                let samples = pools
+                    .iter()
+                    .flat_map(|pool| {
+                        if kind == FAMILY_HISTOGRAM {
+                            BOUNDS
+                                .iter()
+                                .map(|&bound| sample(SAMPLE_BUCKET, 3.0, bound, pool))
+                                .chain([
+                                    sample(SAMPLE_SUM, 12.5, f64::NAN, pool),
+                                    sample(SAMPLE_COUNT, 36.0, f64::NAN, pool),
+                                ])
+                                .collect()
+                        } else {
+                            vec![sample(SAMPLE_VALUE, 1234.0, f64::NAN, pool)]
+                        }
+                    })
+                    .collect();
+                Family {
+                    kind,
+                    name: name.as_bytes(),
+                    help: Some(b"a family of the recorder"),
+                    samples,
+                }
+            })
+            .collect();
+        records(&families)
+    }
+
+    /// The blocks a scrape allocates do not grow with the samples it renders: the view's arenas, the
+    /// buffer of the texts it writes itself (grown by doubling) and the answer.
+    #[test]
+    fn a_scrape_allocates_a_handful_of_blocks_however_many_samples_it_renders() {
+        let cost = |scope: u32, series: usize| {
+            let snap = recorder(series);
+            let freed = WATCH.armed_here(b"", || {
+                render(scope, snap.as_bytes()).expect("renders");
+            });
+            let started = std::time::Instant::now();
+            for _ in 0..20 {
+                render(scope, snap.as_bytes()).expect("renders");
+            }
+            eprintln!(
+                "scope {scope}, {series} series a family: {} blocks, {} bytes (largest {}), {} us a scrape",
+                freed.allocs,
+                freed.alloc_bytes,
+                freed.largest_alloc,
+                started.elapsed().as_micros() / 20
+            );
+            freed.allocs
+        };
+        for (scope, small, large) in
+            [SCOPE_METRICS, SCOPE_HOOKS].map(|scope| (scope, cost(scope, 4), cost(scope, 64)))
+        {
+            assert!(
+                large <= small + 8 && large <= 24,
+                "scope {scope}: {small} blocks for 4 series a family, {large} for 64"
+            );
         }
     }
 }
