@@ -19,8 +19,14 @@ use crate::encoding::{identifier, number, text, HELP, LABEL, VERBATIM};
 
 const TOO_LARGE: &str = "the rendered snapshot exceeds the export answer limit";
 
-/// How many of the last bounds written the view remembers.
+/// How many bounds the view remembers (one slot each, picked by the bound's bits).
 const BOUNDS: usize = 16;
+
+/// The slot of `bits` (a bound's IEEE bits): a Fibonacci hash of them, folded into [`BOUNDS`].
+fn bound_slot(bits: u64) -> usize {
+    let mixed = bits.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+    usize::try_from(mixed).unwrap_or(0) % BOUNDS
+}
 
 /// A text of the view: lent by the snapshot, or a range of the view's own buffer.
 #[derive(Clone, Copy)]
@@ -70,10 +76,10 @@ pub(crate) struct Snapshot<'a> {
     labels: Vec<(Text<'a>, Text<'a>)>,
     /// Every text the view wrote itself.
     held: SecureVec,
-    /// The last bounds written, each with where `held` has its text; the next replaces the oldest
-    /// of them, `written` counting them.
+    /// The bounds written, each with where `held` has its text, in the slot [`bound_slot`] names: a
+    /// bound is found by its slot, never by a scan, and a bound that lands in an occupied slot
+    /// replaces what was there.
     bounds: [Option<(u64, (usize, usize))>; BOUNDS],
-    written: usize,
     /// The families in the exposition's order, each placed as it is added.
     ranked: Vec<usize>,
     /// The host exposition's samples, block by block, each block's in the order of their series.
@@ -123,7 +129,6 @@ impl<'a> Snapshot<'a> {
             labels: Vec::with_capacity(labels),
             held: SecureVec::new(),
             bounds: [None; BOUNDS],
-            written: 0,
             ranked: Vec::with_capacity(families),
             order: Vec::with_capacity(if whole { samples } else { 0 }),
         }
@@ -165,15 +170,22 @@ impl<'a> Snapshot<'a> {
     /// same few.
     pub(crate) fn bound(&mut self, key: &'static str, bound: f64) {
         let bits = bound.to_bits();
-        let known = self.bounds.iter().flatten().find(|(b, _)| *b == bits);
-        let value = if let Some(&(_, value)) = known {
+        let slot = bound_slot(bits);
+        let known = self
+            .bounds
+            .get(slot)
+            .copied()
+            .flatten()
+            .filter(|(b, _)| *b == bits);
+        let value = if let Some((_, value)) = known {
             value
         } else {
             let from = self.held.len();
             number(&mut self.held, bound);
             let value = (from, self.held.len());
-            self.bounds[self.written % BOUNDS] = Some((bits, value));
-            self.written += 1;
+            if let Some(held) = self.bounds.get_mut(slot) {
+                *held = Some((bits, value));
+            }
             value
         };
         let key = Text::Lent(key.as_bytes());
