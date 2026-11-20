@@ -20,3 +20,102 @@ pub(crate) struct MetricFamily {
     pub help: Option<String>,
     pub samples: Vec<MetricSample>,
 }
+
+/// One family as core hands it to `render`: its `FAMILY_*` kind, its raw name and help, its samples.
+pub(crate) struct Family<'a> {
+    pub kind: u32,
+    pub name: &'a [u8],
+    pub help: Option<&'a [u8]>,
+    pub samples: Vec<Sample<'a>>,
+}
+
+/// One sample as core hands it: its `SAMPLE_*` role, its value, its bound (a bucket's `le`, a quantile's
+/// `q`), its labels.
+pub(crate) struct Sample<'a> {
+    pub role: u32,
+    pub value: f64,
+    pub bound: f64,
+    pub labels: Vec<(&'a str, &'a [u8])>,
+}
+
+pub(crate) fn family<'a>(
+    kind: u32,
+    name: &'a str,
+    help: Option<&'a str>,
+    samples: Vec<Sample<'a>>,
+) -> Family<'a> {
+    Family {
+        kind,
+        name: name.as_bytes(),
+        help: help.map(str::as_bytes),
+        samples,
+    }
+}
+
+/// A sample of `role` with its bound.
+pub(crate) fn part<'a>(
+    role: u32,
+    value: f64,
+    bound: f64,
+    labels: &[(&'a str, &'a str)],
+) -> Sample<'a> {
+    Sample {
+        role,
+        value,
+        bound,
+        labels: labels.iter().map(|(k, v)| (*k, v.as_bytes())).collect(),
+    }
+}
+
+/// A plain value sample.
+pub(crate) fn value<'a>(value: f64, labels: &[(&'a str, &'a str)]) -> Sample<'a> {
+    part(
+        busbar_plugin_abi::export::SAMPLE_VALUE,
+        value,
+        f64::NAN,
+        labels,
+    )
+}
+
+/// The snapshot records of `families` (IF §8.5), laid out as core's encoder writes them: per family
+/// M_NAME, M_HELP when there is one, then one M_SAMPLE per sample with its M_LABEL pairs.
+pub(crate) fn records(families: &[Family<'_>]) -> busbar_plugin_abi::records::Reply {
+    use busbar_plugin_abi::export::{tag, FamilyRec, SampleRec};
+    use busbar_plugin_abi::records::{Reply, Writer};
+    let mut out = Reply::new();
+    for f in families {
+        let mut tail = Reply::new();
+        tail.put(tag::M_NAME, f.name).unwrap();
+        if let Some(help) = f.help {
+            tail.put(tag::M_HELP, help).unwrap();
+        }
+        for s in &f.samples {
+            let mut labels = Reply::new();
+            for (k, v) in &s.labels {
+                labels.put_pair(tag::M_LABEL, k, v).unwrap();
+            }
+            let rec = SampleRec {
+                value: s.value,
+                bound: s.bound,
+                ts_ms: 0,
+                role: s.role,
+                _r: 0,
+            };
+            tail.put_pod_tail(tag::M_SAMPLE, &rec, labels.as_bytes())
+                .unwrap();
+        }
+        let rec = FamilyRec {
+            kind: f.kind,
+            _r: 0,
+        };
+        out.put_pod_tail(tag::M_FAMILY, &rec, tail.as_bytes())
+            .unwrap();
+    }
+    out
+}
+
+/// The exposition of `families` for `scope`, through the sink's own `render`.
+pub(crate) fn scrape(scope: u32, families: &[Family<'_>]) -> String {
+    let body = crate::snapshot::render(scope, records(families).as_bytes()).expect("renders");
+    String::from_utf8(body.as_slice().to_vec()).expect("the exposition is text")
+}

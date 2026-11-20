@@ -2,60 +2,20 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! THE REFERENCE RENDERER (tests only): the exposition as the sink rendered it before the
-//! borrowed-view engine (`crate::exposition`) — every text copied and encoded up front, families
-//! ordered by reference, each family's series grouped through a map of label sets. The engine is
-//! held byte-for-byte to it by `crate::exposition_tests`.
+//! borrowed-view engine (`crate::exposition`), over the tests' text model: every text copied and
+//! encoded up front, families ordered by sorting, each family's series grouped through a map of
+//! label sets. The engine is held byte-for-byte to it by `crate::scrape_tests`.
 
-use crate::custody::SecureString;
-use crate::encoding;
-use crate::testmodel::{MetricFamily, MetricSample};
 use std::fmt::Write as _;
 
-/// Reserve the complete rendering before copying any private label. String growth must never
-/// release a prior unwiped allocation. All additions are checked before an output owner exists.
-pub(crate) fn render_buffer(families: &[MetricFamily], blank_line: bool) -> SecureString {
-    let mut bytes = 0usize;
-    let mut add = |n: usize| {
-        bytes = bytes
-            .checked_add(n)
-            .expect("metric rendering size overflow")
-    };
-    for f in families {
-        add(9);
-        add(f.name.len());
-        add(f.kind.len());
-        if let Some(help) = &f.help {
-            add(9);
-            add(f.name.len());
-            add(help.len());
-        }
-        for s in &f.samples {
-            add(s.name.len());
-            add(2);
-            add(s.value.len());
-            if !s.labels.is_empty() {
-                add(2);
-                add(s.labels.len() - 1);
-                for (k, v) in &s.labels {
-                    add(k.len());
-                    add(v.len());
-                    add(3);
-                }
-            }
-        }
-        if blank_line {
-            add(1);
-        }
-    }
-    SecureString::with_capacity(bytes)
-}
+use crate::encoding_tests::{escaped, sanitized};
+use crate::testmodel::{MetricFamily, MetricSample};
 
 /// One family in the Prometheus TEXT exposition format: `# HELP` (when present), `# TYPE`, the
 /// `samples` as handed, and a blank line when `blank_line` (the host exposition closes each family
-/// with one; the hook exposition does not). Every label value and number is written as the snapshot
-/// carries it.
-pub(crate) fn write_family<'a>(
-    out: &mut SecureString,
+/// with one; the hook exposition does not).
+fn write_family<'a>(
+    out: &mut String,
     f: &MetricFamily,
     samples: impl Iterator<Item = &'a MetricSample>,
     blank_line: bool,
@@ -83,23 +43,54 @@ pub(crate) fn write_family<'a>(
     }
 }
 
-pub(crate) fn render_hooks_owned(families: &[MetricFamily]) -> SecureString {
-    let encoded = encoding::encode(families, false);
-    let families = &encoded.0;
+/// `families` with every help and label value escaped and, when `names`, every identifier
+/// normalized.
+fn encode(families: &[MetricFamily], names: bool) -> Vec<MetricFamily> {
+    let name = |s: &str, colon| {
+        if names {
+            sanitized(s, colon)
+        } else {
+            s.to_owned()
+        }
+    };
+    families
+        .iter()
+        .map(|family| MetricFamily {
+            name: name(&family.name, true),
+            kind: family.kind.clone(),
+            help: family.help.as_deref().map(|s| escaped(s, false)),
+            samples: family
+                .samples
+                .iter()
+                .map(|sample| MetricSample {
+                    name: name(&sample.name, true),
+                    labels: sample
+                        .labels
+                        .iter()
+                        .map(|(key, value)| (name(key, false), escaped(value, true)))
+                        .collect(),
+                    value: sample.value.clone(),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+pub(crate) fn render_hooks_owned(families: &[MetricFamily]) -> String {
+    let families = encode(families, false);
     let mut ordered: Vec<&MetricFamily> = families.iter().collect();
     ordered.sort_by(|a, b| a.name.cmp(&b.name));
-    let mut out = render_buffer(families, false);
+    let mut out = String::new();
     for f in ordered {
         write_family(&mut out, f, f.samples.iter(), false);
     }
     out
 }
 
-pub(crate) fn render_owned(families: &[MetricFamily]) -> SecureString {
-    let encoded = encoding::encode(families, true);
-    let families = &encoded.0;
-    let mut out = render_buffer(families, true);
-    let ordered = canonical_order(families);
+pub(crate) fn render_owned(families: &[MetricFamily]) -> String {
+    let families = encode(families, true);
+    let mut out = String::new();
+    let ordered = canonical_order(&families);
     let mut start = 0;
     while start < ordered.len() {
         let first = ordered[start];

@@ -1,96 +1,86 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Prometheus owns metric identifier normalization and text escaping.
-#[cfg(test)]
-use crate::custody::wipe;
-use crate::custody::SecureString;
+//! Prometheus owns metric identifier normalization, text escaping and number spelling.
+//!
+//! Each function appends what the exposition writes to the view's own wiping buffer. The first two
+//! write nothing, and answer `false`, for bytes that are that spelling already: the view then
+//! renders them from where they are.
+use std::io::Write as _;
 
-#[cfg(test)]
-use crate::testmodel::{MetricFamily, MetricSample};
+use busbar_plugin_abi::secure::SecureVec;
 
-pub(super) fn sanitized(s: &str, colon: bool) -> String {
-    let ok = |i: usize, c: char| {
-        c.is_ascii_alphabetic() || c == '_' || (colon && c == ':') || (i > 0 && c.is_ascii_digit())
+/// The bytes a label value escapes.
+pub(super) const LABEL: &[u8] = b"\n\\\"";
+/// The bytes a help text escapes.
+pub(super) const HELP: &[u8] = b"\n\\";
+/// Nothing escaped: a name the hook exposition writes as handed.
+pub(super) const VERBATIM: &[u8] = b"";
+
+/// `bytes` as a metric name (`colon`) or a label key: every character that is not legal where it
+/// stands, and every sequence that is not UTF-8, becomes one `_`.
+pub(super) fn identifier(out: &mut SecureVec, bytes: &[u8], colon: bool) -> bool {
+    let legal = |b: u8, first: bool| {
+        b.is_ascii_alphabetic()
+            || b == b'_'
+            || (colon && b == b':')
+            || (!first && b.is_ascii_digit())
     };
-
-    let mut out = SecureString::with_capacity(s.len());
-    for (i, c) in s.chars().enumerate() {
-        let c = if ok(i, c) { c } else { '_' };
-        out.push(c);
+    if bytes.iter().enumerate().all(|(i, &b)| legal(b, i == 0)) {
+        return false;
     }
-    out.into_string()
-}
-
-pub(super) fn escaped(s: &str, quotes: bool) -> String {
-    let capacity = s.len().checked_mul(2).expect("metric escape size overflow");
-    let mut out = SecureString::with_capacity(capacity);
-    for c in s.chars() {
-        match c {
-            '\n' => out.push_str("\\n"),
-            '"' if quotes => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c => out.push(c),
+    let mut first = true;
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            let kept = u8::try_from(c).ok().filter(|&b| legal(b, first));
+            out.extend_from_slice(&[kept.unwrap_or(b'_')]);
+            first = false;
+        }
+        if !chunk.invalid().is_empty() {
+            out.extend_from_slice(b"_");
+            first = false;
         }
     }
-    out.into_string()
+    true
 }
 
-/// The reference renderer's encoded copies (tests only), wiped on drop.
-#[cfg(test)]
-pub(super) struct Encoded(pub(super) Vec<MetricFamily>);
-
-#[cfg(test)]
-impl Drop for Encoded {
-    fn drop(&mut self) {
-        for family in &mut self.0 {
-            wipe(&mut family.name);
-            wipe(&mut family.kind);
-            if let Some(help) = &mut family.help {
-                wipe(help);
-            }
-            for sample in &mut family.samples {
-                wipe(&mut sample.name);
-                for (key, value) in &mut sample.labels {
-                    wipe(key);
-                    wipe(value);
-                }
-                wipe(&mut sample.value);
-            }
+/// `bytes` as text: every byte of `escapes` escaped (`\n`, `\\`, `\"`), every sequence that is not
+/// UTF-8 read as one U+FFFD.
+pub(super) fn text(out: &mut SecureVec, bytes: &[u8], escapes: &[u8]) -> bool {
+    if std::str::from_utf8(bytes).is_ok() && !bytes.iter().any(|b| escapes.contains(b)) {
+        return false;
+    }
+    for chunk in bytes.utf8_chunks() {
+        let mut rest = chunk.valid().as_bytes();
+        while let Some(at) = rest.iter().position(|b| escapes.contains(b)) {
+            let escaped = [b'\\', if rest[at] == b'\n' { b'n' } else { rest[at] }];
+            out.extend_from_slice(&rest[..at]);
+            out.extend_from_slice(&escaped);
+            rest = &rest[at + 1..];
+        }
+        out.extend_from_slice(rest);
+        if !chunk.invalid().is_empty() {
+            out.extend_from_slice("\u{fffd}".as_bytes());
         }
     }
+    true
 }
 
-#[cfg(test)]
-pub(super) fn encode(families: &[MetricFamily], names: bool) -> Encoded {
-    let name = |s: &str, colon| {
-        if names {
-            sanitized(s, colon)
-        } else {
-            s.to_owned()
-        }
+/// The magnitude below which every whole number is its own shortest decimal: 2^53.
+const WHOLE: f64 = 9_007_199_254_740_992.0;
+
+/// `v` as a Prometheus scrape reads it: `NaN`, `+Inf`, `-Inf`, else the shortest decimal that reads
+/// back to the same number. A whole number (most counts) is written as the integer it is, which is
+/// the same text for less work; `-0` is not one.
+pub(super) fn number(out: &mut SecureVec, v: f64) {
+    let written = if v.is_nan() {
+        out.write_all(b"NaN")
+    } else if v.is_infinite() {
+        out.write_all(if v > 0.0 { b"+Inf" } else { b"-Inf" })
+    } else if v.abs() < WHOLE && v.fract() == 0.0 && (v != 0.0 || v.is_sign_positive()) {
+        write!(out, "{}", v as i64)
+    } else {
+        write!(out, "{v}")
     };
-    Encoded(
-        families
-            .iter()
-            .map(|family| MetricFamily {
-                name: name(&family.name, true),
-                kind: family.kind.clone(),
-                help: family.help.as_deref().map(|s| escaped(s, false)),
-                samples: family
-                    .samples
-                    .iter()
-                    .map(|sample| MetricSample {
-                        name: name(&sample.name, true),
-                        labels: sample
-                            .labels
-                            .iter()
-                            .map(|(key, value)| (name(key, false), escaped(value, true)))
-                            .collect(),
-                        value: sample.value.clone(),
-                    })
-                    .collect(),
-            })
-            .collect(),
-    )
+    written.expect("secure buffer allocation");
 }
