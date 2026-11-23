@@ -8,6 +8,8 @@
 //! written once into the view's own buffer, which wipes itself when the view drops. Families,
 //! samples and labels live in three flat arenas sized exactly up front, the stable order is lists of
 //! indices, and the rendering is counted, then written once into a buffer of exactly that size.
+use std::cmp::{Ordering, Reverse};
+use std::collections::BinaryHeap;
 use std::ops::Range;
 
 use busbar_plugin_abi::export::{FAMILY_COUNTER, FAMILY_GAUGE, FAMILY_HISTOGRAM, FAMILY_SUMMARY};
@@ -22,10 +24,11 @@ const TOO_LARGE: &str = "the rendered snapshot exceeds the export answer limit";
 /// How many bounds the view remembers (one slot each, picked by the bound's bits).
 const BOUNDS: usize = 16;
 
-/// The slot of `bits` (a bound's IEEE bits): a Fibonacci hash of them, folded into [`BOUNDS`].
+/// The slot of `bits` (a bound's IEEE bits), using the high bits of their Fibonacci hash.
 fn bound_slot(bits: u64) -> usize {
-    let mixed = bits.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
-    usize::try_from(mixed).unwrap_or(0) % BOUNDS
+    const _: () = assert!(BOUNDS > 1 && BOUNDS.is_power_of_two());
+    let mixed = bits.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (mixed >> (u64::BITS - BOUNDS.ilog2())) as usize
 }
 
 /// A text of the view: lent by the snapshot, or a range of the view's own buffer.
@@ -80,25 +83,64 @@ pub(crate) struct Snapshot<'a> {
     /// bound is found by its slot, never by a scan, and a bound that lands in an occupied slot
     /// replaces what was there.
     bounds: [Option<(u64, (usize, usize))>; BOUNDS],
-    /// The families in the exposition's order, each placed as it is added.
+    /// The families in the exposition's order, laid out after decoding.
     ranked: Vec<usize>,
     /// The host exposition's samples, block by block, each block's in the order of their series.
     order: Vec<usize>,
 }
+
+/// Consecutive samples of the same series within a family. The first sample represents the run.
+struct SeriesRun<'s, 'a> {
+    view: &'s Snapshot<'a>,
+    aside: Option<&'static [u8]>,
+    start: usize,
+    end: usize,
+}
+
+impl Ord for SeriesRun<'_, '_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.view
+            .series(self.start, self.aside)
+            .cmp(other.view.series(other.start, other.aside))
+            // Equal series keep their encounter order, even across families.
+            .then_with(|| self.start.cmp(&other.start))
+    }
+}
+
+impl PartialOrd for SeriesRun<'_, '_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for SeriesRun<'_, '_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for SeriesRun<'_, '_> {}
 
 /// Where the rendering goes: its size counted, then its bytes written.
 trait Sink {
     fn put(&mut self, bytes: &[u8]);
 }
 
-struct Count(usize);
+#[derive(Default)]
+struct Count {
+    bytes: usize,
+    overflowed: bool,
+}
 
 impl Sink for Count {
     fn put(&mut self, bytes: &[u8]) {
-        self.0 = self
-            .0
-            .checked_add(bytes.len())
-            .expect("metric rendering size overflow");
+        match self.bytes.checked_add(bytes.len()) {
+            Some(total) => self.bytes = total,
+            None => {
+                self.bytes = usize::MAX;
+                self.overflowed = true;
+            }
+        }
     }
 }
 
@@ -205,9 +247,8 @@ impl<'a> Snapshot<'a> {
         });
     }
 
-    /// A family over the samples added since the last one, placed in the exposition's order after
-    /// every family that orders before it or equal to it: equal families keep the order handed. An
-    /// empty help is no help (core writes one for every family).
+    /// A family over the samples added since the last one. An empty help is no help (core writes
+    /// one for every family).
     pub(crate) fn family(&mut self, kind: u32, name: &'a [u8], help: Option<&'a [u8]>) {
         let whole = self.whole;
         let name = self.spelled(name, |out, bytes| {
@@ -221,16 +262,12 @@ impl<'a> Snapshot<'a> {
             .filter(|help| !help.is_empty())
             .map(|help| self.spelled(help, |out, bytes| text(out, bytes, HELP)));
         let samples = self.families.last().map_or(0, |f| f.samples.end)..self.samples.len();
-        let index = self.families.len();
         self.families.push(Family {
             kind,
             name,
             help,
             samples,
         });
-        let rank = self.rank(index);
-        let at = self.ranked.partition_point(|&f| self.rank(f) <= rank);
-        self.ranked.insert(at, index);
     }
 
     /// Where family `f` orders: in the host exposition by kind, name, then kind word; in the hook
@@ -242,6 +279,22 @@ impl<'a> Snapshot<'a> {
             (word, rank, _) if self.whole => (rank, name, word),
             _ => (0, name, ""),
         }
+    }
+
+    /// Lay out families by wire rank, breaking ties by the order handed.
+    fn rank_families(&mut self) {
+        let mut ranked = std::mem::take(&mut self.ranked);
+        {
+            let view = &*self;
+            let mut families = BinaryHeap::with_capacity(view.families.len());
+            for f in 0..view.families.len() {
+                families.push(Reverse((view.rank(f), f)));
+            }
+            while let Some(Reverse((_, f))) = families.pop() {
+                ranked.push(f);
+            }
+        }
+        self.ranked = ranked;
     }
 
     /// The series of sample `s`: its labels as written, the one named `aside` left out.
@@ -282,26 +335,36 @@ impl<'a> Snapshot<'a> {
         }
     }
 
-    /// Lay out the host exposition's samples: each block's, family by family as handed, each
-    /// placed after every one whose series orders before it or equal to it, so duplicates and
-    /// equal series keep the order handed. A run of one series (a histogram's buckets, sum and
-    /// count) is placed whole.
+    /// Lay out each host block's samples in series order. Keep consecutive samples of one series
+    /// together, such as a histogram's buckets, sum and count.
     fn place(&mut self) {
         let mut order = std::mem::take(&mut self.order);
-        self.blocks(|group, rows| {
-            let aside = kind(self.families[group[0]].kind).2;
-            for &f in group {
-                let mut rest = self.families[f].samples.clone();
-                while let Some(s) = rest.next() {
-                    let same = |&n: &usize| self.series(n, aside).eq(self.series(s, aside));
-                    let run = s..s + 1 + rest.clone().take_while(same).count();
-                    let before = |&o: &usize| self.series(o, aside).le(self.series(s, aside));
-                    let at = rows.start + order[rows.start..].partition_point(before);
-                    rest.start = run.end;
-                    order.splice(at..at, run);
+        {
+            let view = &*self;
+            let mut largest_block = 0;
+            view.blocks(|_, rows| largest_block = largest_block.max(rows.len()));
+            let mut runs = BinaryHeap::with_capacity(largest_block);
+            view.blocks(|group, _| {
+                let aside = kind(view.families[group[0]].kind).2;
+                for &f in group {
+                    let mut rest = view.families[f].samples.clone();
+                    while let Some(start) = rest.next() {
+                        let same = |&n: &usize| view.series(n, aside).eq(view.series(start, aside));
+                        let end = start + 1 + rest.clone().take_while(same).count();
+                        runs.push(Reverse(SeriesRun {
+                            view,
+                            aside,
+                            start,
+                            end,
+                        }));
+                        rest.start = end;
+                    }
                 }
-            }
-        });
+                while let Some(Reverse(run)) = runs.pop() {
+                    order.extend(run.start..run.end);
+                }
+            });
+        }
         self.order = order;
     }
 
@@ -354,18 +417,71 @@ impl<'a> Snapshot<'a> {
     /// # Errors
     /// FAILED `F_LIMIT` when it is larger than `limit` bytes; no buffer is allocated for it then.
     pub(crate) fn render(mut self, limit: usize) -> Result<SecureVec, Fail> {
+        self.rank_families();
         if self.whole {
             self.place();
         }
-        let mut size = Count(0);
+        let mut size = Count::default();
         self.write(&mut size);
-        if size.0 > limit {
+        if size.overflowed || size.bytes > limit {
             return Err(Fail::failed_because(F_LIMIT, TOO_LARGE));
         }
-        let mut out = SecureVec::zeroed(size.0);
+        let mut out = SecureVec::zeroed(size.bytes);
         let mut rest = Fill(&mut out);
         self.write(&mut rest);
         debug_assert!(rest.0.is_empty(), "the rendering is the size counted");
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Count, Sink, Snapshot, FAMILY_GAUGE, F_LIMIT};
+
+    #[test]
+    fn count_saturates_on_overflow() {
+        let mut count = Count {
+            bytes: usize::MAX - 1,
+            overflowed: false,
+        };
+        count.put(b"x");
+        assert_eq!(count.bytes, usize::MAX);
+        assert!(!count.overflowed);
+
+        count.put(b"x");
+        assert_eq!(count.bytes, usize::MAX);
+        assert!(count.overflowed);
+    }
+
+    #[test]
+    fn render_accepts_a_body_at_the_limit() {
+        let snapshot = || {
+            let mut view = Snapshot::with_capacity(true, 1, 1, 0);
+            view.sample("", 1.0);
+            view.family(FAMILY_GAUGE, b"temperature", None);
+            view
+        };
+        let expected = b"# TYPE temperature gauge\ntemperature 1\n\n";
+        let body = snapshot().render(expected.len()).expect("fits exactly");
+        assert_eq!(body.as_slice(), expected);
+
+        let Err(fail) = snapshot().render(expected.len() - 1) else {
+            panic!("one byte over the limit");
+        };
+        assert_eq!(fail.code(), F_LIMIT);
+    }
+
+    #[test]
+    fn common_histogram_bounds_reuse_their_text() {
+        let bounds = [1.0, 2.0, 4.0, f64::INFINITY];
+        let mut view = Snapshot::with_capacity(true, 0, 0, 2 * bounds.len());
+        for bound in bounds {
+            view.bound("le", bound);
+        }
+        let held = view.held.len();
+        for bound in bounds {
+            view.bound("le", bound);
+        }
+        assert_eq!(view.held.len(), held);
     }
 }

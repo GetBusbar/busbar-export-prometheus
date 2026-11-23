@@ -45,32 +45,28 @@ Labels, values and HELP text retain the host's existing escaping; a family witho
 hook exposition keeps each family's sample order and sorts families by name. The plugin does not
 collect or persist metrics itself.
 
-The export ABI limits one response body to 16 MiB. A larger rendered snapshot fails with an
-explanation instead of returning a partial exposition. A scrape reads the texts core lent in
-place; it allocates its index arenas, one wiped buffer for the texts it writes itself (numbers,
-normalized or escaped texts) and the answer, however many samples it renders.
+The export ABI limits one response body to 16 MiB. The sink rejects a larger rendered snapshot
+before allocating the response body. It reads the texts core lends in place. Its scratch space
+depends on the input and includes indexes and a wiped buffer for formatted numbers and normalized
+or escaped text.
 
 ## Differences from 1.5.5
 
-- A rendered exposition larger than 16 MiB is failed with an explanation
-  (`the rendered snapshot exceeds the export answer limit`), on `GET /metrics` and on
-  `GET /metrics/hooks`. A snapshot that would render past that limit fails before any buffer is
-  allocated for it. 1.5.5
-  (`crates/busbar/src/export/prometheus.rs:43`) rendered the in-process recorder straight into
-  the response with no size bound. The export ABI caps one
-  answer at 16 MiB, and a bounded answer keeps a runaway recorder from tying up unbounded memory.
+- The sink rejects expositions larger than 16 MiB with the error
+  `the rendered snapshot exceeds the export answer limit` on `GET /metrics` and
+  `GET /metrics/hooks`. 1.5.5 (`crates/busbar/src/export/prometheus.rs:43`) rendered the
+  in-process recorder straight into the response with no size bound.
 
 ## Build
 
 ```bash
-cargo build --release -p busbar-export-prometheus-plugin
+cargo build --release -p busbar-export-prometheus-plugin --features dropped-in
 ```
 
 ## Tests
 
-```bash
-cargo test --workspace --locked
-```
+Build the droppable library and set `BUSBAR_PLUGIN_CDYLIB` to its path using the
+[contributor test instructions](CONTRIBUTING.md#before-you-open-a-pull-request).
 
 ## License
 

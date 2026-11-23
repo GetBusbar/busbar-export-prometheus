@@ -396,8 +396,8 @@ fn edge_cases_render_as_the_reference_renders_them() {
         ],
         &numbers,
     );
-    // Distinct raw names that normalize to one wire name: one header (the first with a help), every
-    // sample, series ordered across both; the same wire name under another kind stays its own family.
+    // Distinct raw names that normalize to one wire name share a header and a series order. Equal
+    // series keep their encounter order, as do equal names in the hook exposition.
     same(
         &[
             family(FAMILY_COUNTER, "a.b", None, vec![value(1.0, &[("x", "2")])]),
@@ -405,7 +405,13 @@ fn edge_cases_render_as_the_reference_renders_them() {
                 FAMILY_COUNTER,
                 "a-b",
                 Some("second"),
-                vec![value(-2.0, &[("x", "1")])],
+                vec![value(-2.0, &[("x", "1")]), value(0.1, &[("x", "2")])],
+            ),
+            family(
+                FAMILY_COUNTER,
+                "a-b",
+                Some("third"),
+                vec![value(0.99, &[("x", "2")])],
             ),
             family(
                 FAMILY_GAUGE,
