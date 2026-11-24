@@ -160,14 +160,18 @@ impl Export for Prometheus {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let body = snapshot::render(scope, snapshot.get())?;
-        let content_type = if scope == SCOPE_HOOKS {
-            HOOKS_CONTENT_TYPE
-        } else {
-            METRICS_CONTENT_TYPE
-        };
-        out.put_text(tag::CONTENT_TYPE, content_type)?;
+        out.put_text(tag::CONTENT_TYPE, content_type(scope))?;
         out.put(tag::BODY, body.as_slice())?;
         Ok(())
+    }
+}
+
+/// The content type of `scope`'s answer: `/metrics/hooks` carries a charset, `/metrics` does not.
+const fn content_type(scope: u32) -> &'static str {
+    if scope == SCOPE_HOOKS {
+        HOOKS_CONTENT_TYPE
+    } else {
+        METRICS_CONTENT_TYPE
     }
 }
 

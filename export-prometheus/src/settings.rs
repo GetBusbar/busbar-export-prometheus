@@ -19,7 +19,8 @@ use busbar_plugin_abi::fail::Fail;
 struct Bag {
     /// REQUIRED: the retention window of the rolling quantile summary, in seconds — positive.
     buffer_seconds: u64,
-    /// The per-key scrape-time projection bound (2000 when omitted, by the published schema).
+    /// The per-key scrape-time projection bound, validated only (0 here when omitted; the host
+    /// applies the published schema default, 2000).
     #[serde(default, rename = "key_gauge_limit")]
     _key_gauge_limit: u64,
 }

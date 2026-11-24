@@ -33,8 +33,8 @@ fn invalid(why: &'static str) -> Fail {
     Fail::refused_because(R_INVALID, why)
 }
 
-/// How many families, samples and labels `bytes` holds, a bound its role writes as a label
-/// counted, so the view's arenas are sized exactly.
+/// How many families, samples and labels `bytes` holds, a bucket or quantile sample counting its
+/// bound as one more label, so the view's arenas are sized exactly.
 fn counts(bytes: &[u8]) -> Result<(usize, usize, usize), Fail> {
     let (mut families, mut samples, mut labels) = (0usize, 0usize, 0usize);
     for rec in Records::new(bytes) {

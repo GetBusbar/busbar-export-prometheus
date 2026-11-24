@@ -60,6 +60,49 @@ fn a_snapshot_that_is_not_one_family_record_per_family_is_refused_invalid() {
 }
 
 #[test]
+fn nested_records_too_short_for_their_shape_are_refused_not_a_panic() {
+    // A family body shorter than its `FamilyRec`.
+    let mut short_family = Reply::new();
+    short_family.put(tag::M_FAMILY, &[0; 3]).unwrap();
+    assert!(
+        render(SCOPE_METRICS, short_family.as_bytes()).is_err(),
+        "a family body shorter than its record"
+    );
+
+    // A sample body shorter than its `SampleRec`.
+    let mut tail = Reply::new();
+    tail.put_text(tag::M_NAME, "g").unwrap();
+    tail.put(tag::M_SAMPLE, &[0; 5]).unwrap();
+    for scope in [SCOPE_METRICS, SCOPE_HOOKS] {
+        assert!(
+            render(scope, family_of(&tail).as_bytes()).is_err(),
+            "a sample body shorter than its record, scope {scope}"
+        );
+    }
+
+    // A label whose body is not a key and value pair.
+    let sample = SampleRec {
+        value: 1.0,
+        bound: f64::NAN,
+        ts_ms: 0,
+        role: SAMPLE_VALUE,
+        _r: 0,
+    };
+    let mut labels = Reply::new();
+    labels.put(tag::M_LABEL, &[0xff; 3]).unwrap();
+    let mut tail = Reply::new();
+    tail.put_text(tag::M_NAME, "g").unwrap();
+    tail.put_pod_tail(tag::M_SAMPLE, &sample, labels.as_bytes())
+        .unwrap();
+    for scope in [SCOPE_METRICS, SCOPE_HOOKS] {
+        assert!(
+            render(scope, family_of(&tail).as_bytes()).is_err(),
+            "a label that is not a pair, scope {scope}"
+        );
+    }
+}
+
+#[test]
 fn a_family_is_refused_invalid_for_what_it_may_not_hold_and_for_having_no_name() {
     let mut tail = Reply::new();
     tail.put_text(tag::M_HELP, "no name").unwrap();
@@ -389,4 +432,17 @@ mod custody {
             );
         }
     }
+}
+
+#[test]
+fn each_scope_answers_its_content_type_within_the_documented_limit() {
+    assert_eq!(
+        crate::content_type(SCOPE_METRICS),
+        "text/plain; version=0.0.4"
+    );
+    assert_eq!(
+        crate::content_type(SCOPE_HOOKS),
+        "text/plain; version=0.0.4; charset=utf-8"
+    );
+    assert_eq!(crate::MAX_OUT, 16 * 1024 * 1024, "the README's 16 MiB");
 }

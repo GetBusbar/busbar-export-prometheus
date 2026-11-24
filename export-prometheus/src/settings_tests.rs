@@ -103,6 +103,12 @@ fn published_settings_schema_matches_the_operator_parser() {
     assert_eq!(schema["additionalProperties"], false);
     assert_eq!(schema["properties"]["buffer_seconds"]["minimum"], 1);
     assert_eq!(schema["properties"]["key_gauge_limit"]["default"], 2000);
+    // The D_RECORDER declaration states the published default and no other bound.
+    assert_eq!(
+        schema["properties"]["key_gauge_limit"]["default"],
+        crate::RECORDER_KEY_GAUGE_LIMIT
+    );
+    assert_eq!(crate::RECORDER_RETENTION_S, 0);
     assert_eq!(
         schema["properties"]["buffer_seconds"]["x-busbar-recorder"],
         "retention_seconds"

@@ -81,6 +81,9 @@ fn metric_and_label_names_keep_existing_sanitization() {
         "busbar_ok",
         "busbar:ok",
         "9lead",
+        ".1",
+        "-9",
+        "é1",
         "a.b-c",
         ":colon",
         "ü",
@@ -96,5 +99,20 @@ fn metric_and_label_names_keep_existing_sanitization() {
             reference::sanitize_label_key(s),
             "{s:?}"
         );
+    }
+}
+
+#[test]
+fn a_digit_after_an_invalid_first_sequence_is_kept() {
+    for (raw, expected) in [
+        (b"\xff9".as_slice(), "_9"),
+        (b"\xff\xfe9", "__9"),
+        (b".\xff9", "__9"),
+    ] {
+        for colon in [true, false] {
+            let mut out = SecureVec::new();
+            assert!(identifier(&mut out, raw, colon), "{raw:?}");
+            assert_eq!(out.as_slice(), expected.as_bytes(), "{raw:?}");
+        }
     }
 }
