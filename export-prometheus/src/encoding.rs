@@ -54,23 +54,32 @@ pub(super) fn identifier(out: &mut SecureVec, bytes: &[u8], colon: bool) -> bool
 /// `bytes` as text: every byte of `escapes` escaped (`\n`, `\\`, `\"`), every sequence that is not
 /// UTF-8 read as one U+FFFD.
 pub(super) fn text(out: &mut SecureVec, bytes: &[u8], escapes: &[u8]) -> bool {
-    if std::str::from_utf8(bytes).is_ok() && !bytes.iter().any(|b| escapes.contains(b)) {
-        return false;
+    if std::str::from_utf8(bytes).is_ok() {
+        let Some(at) = bytes.iter().position(|b| escapes.contains(b)) else {
+            return false;
+        };
+        let (prefix, rest) = bytes.split_at(at);
+        out.extend_from_slice(prefix);
+        escape(out, rest, escapes);
+        return true;
     }
     for chunk in bytes.utf8_chunks() {
-        let mut rest = chunk.valid().as_bytes();
-        while let Some(at) = rest.iter().position(|b| escapes.contains(b)) {
-            let escaped = [b'\\', if rest[at] == b'\n' { b'n' } else { rest[at] }];
-            out.extend_from_slice(&rest[..at]);
-            out.extend_from_slice(&escaped);
-            rest = &rest[at + 1..];
-        }
-        out.extend_from_slice(rest);
+        escape(out, chunk.valid().as_bytes(), escapes);
         if !chunk.invalid().is_empty() {
             out.extend_from_slice("\u{fffd}".as_bytes());
         }
     }
     true
+}
+
+fn escape(out: &mut SecureVec, mut rest: &[u8], escapes: &[u8]) {
+    while let Some(at) = rest.iter().position(|b| escapes.contains(b)) {
+        let escaped = [b'\\', if rest[at] == b'\n' { b'n' } else { rest[at] }];
+        out.extend_from_slice(&rest[..at]);
+        out.extend_from_slice(&escaped);
+        rest = &rest[at + 1..];
+    }
+    out.extend_from_slice(rest);
 }
 
 /// The magnitude below which every whole number is its own shortest decimal: 2^53.

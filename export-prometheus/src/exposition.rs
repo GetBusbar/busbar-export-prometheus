@@ -19,6 +19,9 @@ use crate::encoding::{identifier, number, text, HELP, LABEL, VERBATIM};
 
 const TOO_LARGE: &str = "the rendered snapshot exceeds the export answer limit";
 
+pub(crate) const BUCKET_BOUND_LABEL: &[u8] = b"le";
+pub(crate) const QUANTILE_BOUND_LABEL: &[u8] = b"quantile";
+
 /// The slot index width of the bound cache.
 const BOUND_SLOT_BITS: u32 = 4;
 /// How many bounds the view remembers (one slot each, picked by the bound's bits).
@@ -78,8 +81,8 @@ const fn kind(kind: u32) -> (&'static str, u8, Option<&'static [u8]>) {
     match kind {
         FAMILY_COUNTER => ("counter", 0, None),
         FAMILY_GAUGE => ("gauge", 1, None),
-        FAMILY_HISTOGRAM => ("histogram", 2, Some(b"le")),
-        FAMILY_SUMMARY => ("summary", 2, Some(b"quantile")),
+        FAMILY_HISTOGRAM => ("histogram", 2, Some(BUCKET_BOUND_LABEL)),
+        FAMILY_SUMMARY => ("summary", 2, Some(QUANTILE_BOUND_LABEL)),
         _ => ("untyped", 3, None),
     }
 }
@@ -102,8 +105,6 @@ pub(crate) struct Snapshot<'a> {
     bounds: [Option<(u64, (usize, usize))>; BOUNDS],
     /// The families in the exposition's order, each placed as it is added.
     ranked: Vec<usize>,
-    /// The host exposition's samples, block by block, each block's in the order of their series.
-    order: Vec<usize>,
 }
 
 /// Where the rendering goes: its size counted, then its bytes written.
@@ -150,7 +151,6 @@ impl<'a> Snapshot<'a> {
             held: SecureVec::new(),
             bounds: [None; BOUNDS],
             ranked: Vec::with_capacity(families),
-            order: Vec::with_capacity(if whole { samples } else { 0 }),
         }
     }
 
@@ -188,7 +188,7 @@ impl<'a> Snapshot<'a> {
     /// The label a sample's role writes after its own: a bucket's `le`, a quantile's `quantile`.
     /// A bound written a moment ago is not written again: every series of a histogram repeats the
     /// same few.
-    pub(crate) fn bound(&mut self, key: &'static str, bound: f64) {
+    pub(crate) fn bound(&mut self, key: &'static [u8], bound: f64) {
         let bits = bound.to_bits();
         let cached = &mut self.bounds[bound_slot(bits)];
         let value = match *cached {
@@ -201,7 +201,7 @@ impl<'a> Snapshot<'a> {
                 value
             }
         };
-        let key = Text::Lent(key.as_bytes());
+        let key = Text::Lent(key);
         self.labels.push((key, Text::Held(value.0, value.1)));
     }
 
@@ -271,39 +271,32 @@ impl<'a> Snapshot<'a> {
             })
     }
 
-    /// Every block of the exposition in order, handed to `each` as its families and its samples.
-    /// In the host exposition the families sharing a wire name and kind are one block (distinct
-    /// raw names can normalize to one), its samples a range of `order`; in the hook exposition
-    /// each family is its own block, its samples its own, as handed.
-    fn blocks<'s>(&'s self, mut each: impl FnMut(&'s [usize], Range<usize>)) {
+    /// The families in each block, in exposition order. A host block groups families sharing a wire
+    /// name and kind; each hook family is its own block.
+    fn blocks(&self) -> impl Iterator<Item = &[usize]> {
         let mut rest = self.ranked.as_slice();
-        let mut placed = 0;
-        while let Some(&first) = rest.first() {
-            let rank = self.rank(first);
-            let (group, others) = rest.split_at(if self.whole {
-                rest.iter().take_while(|&&f| self.rank(f) == rank).count()
+        std::iter::from_fn(move || {
+            let (&first, tail) = rest.split_first()?;
+            let families = if self.whole {
+                let rank = self.rank(first);
+                1 + tail.iter().take_while(|&&f| self.rank(f) == rank).count()
             } else {
                 1
-            });
-            let rows = if self.whole {
-                let samples: usize = group.iter().map(|&f| self.families[f].samples.len()).sum();
-                placed..placed + samples
-            } else {
-                self.families[first].samples.clone()
             };
-            placed = rows.end;
-            each(group, rows);
+            let (group, others) = rest.split_at(families);
             rest = others;
-        }
+            Some(group)
+        })
     }
 
     /// Lay out the host exposition's samples: each block's, family by family as handed, each
     /// placed after every one whose series orders before it or equal to it, so duplicates and
     /// equal series keep the order handed. A run of one series (a histogram's buckets, sum and
     /// count) is placed whole.
-    fn place(&mut self) {
-        let mut order = std::mem::take(&mut self.order);
-        self.blocks(|group, rows| {
+    fn ordered_samples(&self) -> Vec<usize> {
+        let mut order = Vec::with_capacity(self.samples.len());
+        for group in self.blocks() {
+            let start = order.len();
             let aside = kind(self.families[group[0]].kind).2;
             for &f in group {
                 let mut rest = self.families[f].samples.clone();
@@ -311,19 +304,20 @@ impl<'a> Snapshot<'a> {
                     let same = |&n: &usize| self.series(n, aside).eq(self.series(s, aside));
                     let run = s..s + 1 + rest.clone().take_while(same).count();
                     let before = |&o: &usize| self.series(o, aside).le(self.series(s, aside));
-                    let at = rows.start + order[rows.start..].partition_point(before);
+                    let at = start + order[start..].partition_point(before);
                     rest.start = run.end;
                     order.splice(at..at, run);
                 }
             }
-        });
-        self.order = order;
+        }
+        order
     }
 
     /// The rendering into `out`: per block `# HELP` (the first of its families that has one),
     /// `# TYPE`, the samples, and a blank line when the exposition closes blocks with one.
-    fn write(&self, out: &mut impl Sink) {
-        self.blocks(|group, rows| {
+    /// Counting can visit the samples as handed because their order does not affect the size.
+    fn write(&self, out: &mut impl Sink, mut order: Option<&[usize]>) {
+        for group in self.blocks() {
             let helped = group.iter().find(|&&f| self.families[f].help.is_some());
             let family = &self.families[*helped.unwrap_or(&group[0])];
             let name = self.get(family.name);
@@ -339,47 +333,59 @@ impl<'a> Snapshot<'a> {
             out.put(b" ");
             out.put(kind(family.kind).0.as_bytes());
             out.put(b"\n");
-            for row in rows {
-                let sample = &self.samples[if self.whole { self.order[row] } else { row }];
-                out.put(name);
-                out.put(sample.suffix.as_bytes());
-                let labels = &self.labels[sample.labels.clone()];
-                for (i, &(key, value)) in labels.iter().enumerate() {
-                    out.put(if i == 0 { b"{" } else { b"," });
-                    out.put(self.get(key));
-                    out.put(b"=\"");
-                    out.put(self.get(value));
-                    out.put(b"\"");
+            if let Some(remaining) = order {
+                let count = group.iter().map(|&f| self.families[f].samples.len()).sum();
+                let (rows, rest) = remaining.split_at(count);
+                self.write_samples(out, name, rows.iter().copied());
+                order = Some(rest);
+            } else {
+                for &f in group {
+                    self.write_samples(out, name, self.families[f].samples.clone());
                 }
-                if !labels.is_empty() {
-                    out.put(b"}");
-                }
-                out.put(b" ");
-                out.put(&self.held.as_slice()[sample.value.clone()]);
-                out.put(b"\n");
             }
             if self.whole {
                 out.put(b"\n");
             }
-        });
+        }
+    }
+
+    fn write_samples(&self, out: &mut impl Sink, name: &[u8], rows: impl Iterator<Item = usize>) {
+        for row in rows {
+            let sample = &self.samples[row];
+            out.put(name);
+            out.put(sample.suffix.as_bytes());
+            let labels = &self.labels[sample.labels.clone()];
+            for (i, &(key, value)) in labels.iter().enumerate() {
+                out.put(if i == 0 { b"{" } else { b"," });
+                out.put(self.get(key));
+                out.put(b"=\"");
+                out.put(self.get(value));
+                out.put(b"\"");
+            }
+            if !labels.is_empty() {
+                out.put(b"}");
+            }
+            out.put(b" ");
+            out.put(&self.held.as_slice()[sample.value.clone()]);
+            out.put(b"\n");
+        }
     }
 
     /// The exposition, in a buffer of exactly its size.
     ///
     /// # Errors
-    /// FAILED `F_LIMIT` when it is larger than `limit` bytes; no buffer is allocated for it then.
-    pub(crate) fn render(mut self, limit: usize) -> Result<SecureVec, Fail> {
-        if self.whole {
-            self.place();
-        }
+    /// FAILED `F_LIMIT` when it is larger than `limit` bytes, before ordering the samples or
+    /// allocating the answer.
+    pub(crate) fn render(&self, limit: usize) -> Result<SecureVec, Fail> {
         let mut size = Count(0);
-        self.write(&mut size);
+        self.write(&mut size, None);
         if size.0 > limit {
             return Err(Fail::failed_because(F_LIMIT, TOO_LARGE));
         }
+        let order = self.whole.then(|| self.ordered_samples());
         let mut out = SecureVec::zeroed(size.0);
         let mut rest = Fill(&mut out);
-        self.write(&mut rest);
+        self.write(&mut rest, order.as_deref());
         debug_assert!(rest.0.is_empty(), "the rendering is the size counted");
         Ok(out)
     }
@@ -387,18 +393,18 @@ impl<'a> Snapshot<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::Snapshot;
+    use super::{Snapshot, BUCKET_BOUND_LABEL};
 
     #[test]
     fn repeated_integral_histogram_bounds_reuse_their_text() {
         let mut view = Snapshot::with_capacity(true, 0, 0, 8);
         let bounds = [1.0, 2.0, 4.0, 8.0];
         for bound in bounds {
-            view.bound("le", bound);
+            view.bound(BUCKET_BOUND_LABEL, bound);
         }
         let stored = view.held.len();
         for bound in bounds {
-            view.bound("le", bound);
+            view.bound(BUCKET_BOUND_LABEL, bound);
         }
         assert_eq!(view.held.len(), stored);
     }

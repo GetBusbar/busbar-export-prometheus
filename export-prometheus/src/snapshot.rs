@@ -18,7 +18,7 @@ use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::records::{Rec, Records};
 use busbar_plugin_abi::secure::SecureVec;
 
-use crate::exposition::{Snapshot, Suffix};
+use crate::exposition::{Snapshot, Suffix, BUCKET_BOUND_LABEL, QUANTILE_BOUND_LABEL};
 
 const STRAY_RECORD: &str = "the metric snapshot holds a record that is not a family";
 const UNKNOWN_IN_FAMILY: &str = "a metric family holds a record that is not a name, help or sample";
@@ -59,8 +59,8 @@ fn sample<'a>(view: &mut Snapshot<'a>, rec: &Rec<'a>) -> Result<(), Fail> {
     let (sample, tail): (SampleRec, &'a [u8]) = rec.pod_tail()?;
     let (suffix, bound) = match sample.role {
         SAMPLE_VALUE => (Suffix::None, None),
-        SAMPLE_QUANTILE => (Suffix::None, Some("quantile")),
-        SAMPLE_BUCKET => (Suffix::Bucket, Some("le")),
+        SAMPLE_QUANTILE => (Suffix::None, Some(QUANTILE_BOUND_LABEL)),
+        SAMPLE_BUCKET => (Suffix::Bucket, Some(BUCKET_BOUND_LABEL)),
         SAMPLE_SUM => (Suffix::Sum, None),
         SAMPLE_COUNT => (Suffix::Count, None),
         _ => return Err(invalid(BAD_ROLE)),
