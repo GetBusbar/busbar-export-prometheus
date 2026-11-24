@@ -26,18 +26,11 @@ pub(super) fn identifier(out: &mut SecureVec, bytes: &[u8], colon: bool) -> bool
             || (colon && b == b':')
             || (!first && b.is_ascii_digit())
     };
-    let Some(invalid) = bytes
-        .iter()
-        .enumerate()
-        .position(|(i, &b)| !legal(b, i == 0))
-    else {
+    if bytes.iter().enumerate().all(|(i, &b)| legal(b, i == 0)) {
         return false;
-    };
-    // The accepted prefix is ASCII, so the first invalid byte starts a new character or chunk.
-    let (prefix, rest) = bytes.split_at(invalid);
-    out.extend_from_slice(prefix);
-    let mut first = prefix.is_empty();
-    for chunk in rest.utf8_chunks() {
+    }
+    let mut first = true;
+    for chunk in bytes.utf8_chunks() {
         for c in chunk.valid().chars() {
             let kept = u8::try_from(c).ok().filter(|&b| legal(b, first));
             out.extend_from_slice(&[kept.unwrap_or(b'_')]);
@@ -54,32 +47,23 @@ pub(super) fn identifier(out: &mut SecureVec, bytes: &[u8], colon: bool) -> bool
 /// `bytes` as text: every byte of `escapes` escaped (`\n`, `\\`, `\"`), every sequence that is not
 /// UTF-8 read as one U+FFFD.
 pub(super) fn text(out: &mut SecureVec, bytes: &[u8], escapes: &[u8]) -> bool {
-    if std::str::from_utf8(bytes).is_ok() {
-        let Some(at) = bytes.iter().position(|b| escapes.contains(b)) else {
-            return false;
-        };
-        let (prefix, rest) = bytes.split_at(at);
-        out.extend_from_slice(prefix);
-        escape(out, rest, escapes);
-        return true;
+    if std::str::from_utf8(bytes).is_ok() && !bytes.iter().any(|b| escapes.contains(b)) {
+        return false;
     }
     for chunk in bytes.utf8_chunks() {
-        escape(out, chunk.valid().as_bytes(), escapes);
+        let mut rest = chunk.valid().as_bytes();
+        while let Some(at) = rest.iter().position(|b| escapes.contains(b)) {
+            let escaped = [b'\\', if rest[at] == b'\n' { b'n' } else { rest[at] }];
+            out.extend_from_slice(&rest[..at]);
+            out.extend_from_slice(&escaped);
+            rest = &rest[at + 1..];
+        }
+        out.extend_from_slice(rest);
         if !chunk.invalid().is_empty() {
             out.extend_from_slice("\u{fffd}".as_bytes());
         }
     }
     true
-}
-
-fn escape(out: &mut SecureVec, mut rest: &[u8], escapes: &[u8]) {
-    while let Some(at) = rest.iter().position(|b| escapes.contains(b)) {
-        let escaped = [b'\\', if rest[at] == b'\n' { b'n' } else { rest[at] }];
-        out.extend_from_slice(&rest[..at]);
-        out.extend_from_slice(&escaped);
-        rest = &rest[at + 1..];
-    }
-    out.extend_from_slice(rest);
 }
 
 /// The magnitude below which every whole number is its own shortest decimal: 2^53.

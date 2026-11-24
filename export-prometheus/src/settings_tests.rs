@@ -95,6 +95,7 @@ fn its_settings_refusals_are_the_configurations_words() {
 #[test]
 fn published_settings_schema_matches_the_operator_parser() {
     let schema = settings_profile::json(crate::SETTINGS_SCHEMA.as_bytes());
+    let profile = settings_profile::validator(&schema).unwrap();
     assert_eq!(
         schema["required"],
         settings_profile::json(br#"["buffer_seconds"]"#)
@@ -102,17 +103,32 @@ fn published_settings_schema_matches_the_operator_parser() {
     assert_eq!(schema["additionalProperties"], false);
     assert_eq!(schema["properties"]["buffer_seconds"]["minimum"], 1);
     assert_eq!(schema["properties"]["key_gauge_limit"]["default"], 2000);
+    assert_eq!(
+        schema["properties"]["buffer_seconds"]["x-busbar-recorder"],
+        "retention_seconds"
+    );
+    assert_eq!(
+        schema["properties"]["key_gauge_limit"]["x-busbar-recorder"],
+        "key_gauge_limit"
+    );
     for (value, accepted) in [
         (r#"{"buffer_seconds":1}"#, true),
+        (r#"{"buffer_seconds":18446744073709551615}"#, true),
         (r#"{"buffer_seconds":60,"key_gauge_limit":2000}"#, true),
         (r#"{"buffer_seconds":60,"key_gauge_limit":0}"#, true),
+        (
+            r#"{"buffer_seconds":60,"key_gauge_limit":18446744073709551615}"#,
+            true,
+        ),
         ("{}", false),
         (r#"{"buffer_seconds":0}"#, false),
         (r#"{"buffer_seconds":"60"}"#, false),
         (r#"{"buffer_seconds":60,"key_gauge_limit":-1}"#, false),
         (r#"{"buffer_seconds":60,"unknown":1}"#, false),
     ] {
-        assert_eq!(check(value.as_bytes()).is_ok(), accepted, "{value}");
+        let document = settings_profile::instance(value.as_bytes()).unwrap();
+        assert_eq!(profile.is_valid(&document), accepted, "profile: {value}");
+        assert_eq!(check(value.as_bytes()).is_ok(), accepted, "native: {value}");
     }
 }
 

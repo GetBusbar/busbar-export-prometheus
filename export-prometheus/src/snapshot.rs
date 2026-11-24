@@ -4,10 +4,11 @@
 //! THE SNAPSHOT CORE LENDS (IF §8.5): records, decoded in place and rendered as the Prometheus text
 //! exposition.
 //!
-//! One M_FAMILY per family: a `FamilyRec`, then nested M_NAME, M_HELP and M_SAMPLE*; each M_SAMPLE is a
-//! `SampleRec` then nested M_LABEL pairs. A sample carries no name: the exposition spells it from the
-//! family's name and the sample's role (`_bucket`, `_sum`, `_count`), spells the bucket bound as `le`
-//! and the quantile as `quantile`, and writes every number as a scrape reads it.
+//! Each M_FAMILY holds a `FamilyRec` and nested records: one M_NAME, at most one M_HELP, and zero or
+//! more M_SAMPLE records. Each M_SAMPLE holds a `SampleRec` followed by nested M_LABEL pairs.
+//! The exposition spells the sample name from the family's name and the sample's role
+//! (`_bucket`, `_sum`, `_count`), spells the bucket bound as `le` and the quantile as `quantile`, and
+//! writes every number as a scrape reads it.
 
 use busbar_plugin_abi::export::{
     tag, FamilyRec, SampleRec, SAMPLE_BUCKET, SAMPLE_COUNT, SAMPLE_QUANTILE, SAMPLE_SUM,
@@ -18,12 +19,14 @@ use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::records::{Rec, Records};
 use busbar_plugin_abi::secure::SecureVec;
 
-use crate::exposition::{Snapshot, Suffix, BUCKET_BOUND_LABEL, QUANTILE_BOUND_LABEL};
+use crate::exposition::Snapshot;
 
 const STRAY_RECORD: &str = "the metric snapshot holds a record that is not a family";
 const UNKNOWN_IN_FAMILY: &str = "a metric family holds a record that is not a name, help or sample";
 const UNKNOWN_IN_SAMPLE: &str = "a metric sample holds a record that is not a label";
 const NO_NAME: &str = "a metric family has no name";
+const DUPLICATE_NAME: &str = "a metric family has more than one name";
+const DUPLICATE_HELP: &str = "a metric family has more than one help record";
 const BAD_ROLE: &str = "a metric sample has a role this sink does not know";
 
 fn invalid(why: &'static str) -> Fail {
@@ -58,11 +61,11 @@ fn counts(bytes: &[u8]) -> Result<(usize, usize, usize), Fail> {
 fn sample<'a>(view: &mut Snapshot<'a>, rec: &Rec<'a>) -> Result<(), Fail> {
     let (sample, tail): (SampleRec, &'a [u8]) = rec.pod_tail()?;
     let (suffix, bound) = match sample.role {
-        SAMPLE_VALUE => (Suffix::None, None),
-        SAMPLE_QUANTILE => (Suffix::None, Some(QUANTILE_BOUND_LABEL)),
-        SAMPLE_BUCKET => (Suffix::Bucket, Some(BUCKET_BOUND_LABEL)),
-        SAMPLE_SUM => (Suffix::Sum, None),
-        SAMPLE_COUNT => (Suffix::Count, None),
+        SAMPLE_VALUE => ("", None),
+        SAMPLE_QUANTILE => ("", Some("quantile")),
+        SAMPLE_BUCKET => ("_bucket", Some("le")),
+        SAMPLE_SUM => ("_sum", None),
+        SAMPLE_COUNT => ("_count", None),
         _ => return Err(invalid(BAD_ROLE)),
     };
     for label in Records::new(tail) {
@@ -99,8 +102,16 @@ pub(crate) fn render(scope: u32, bytes: &[u8]) -> Result<SecureVec, Fail> {
         for inner in Records::new(tail) {
             let inner = inner?;
             match inner.tag {
-                tag::M_NAME => name = Some(inner.body),
-                tag::M_HELP => help = Some(inner.body),
+                tag::M_NAME => {
+                    if name.replace(inner.body).is_some() {
+                        return Err(invalid(DUPLICATE_NAME));
+                    }
+                }
+                tag::M_HELP => {
+                    if help.replace(inner.body).is_some() {
+                        return Err(invalid(DUPLICATE_HELP));
+                    }
+                }
                 tag::M_SAMPLE => sample(&mut view, &inner)?,
                 _ => return Err(invalid(UNKNOWN_IN_FAMILY)),
             }

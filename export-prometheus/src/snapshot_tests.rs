@@ -81,6 +81,60 @@ fn a_family_is_refused_invalid_for_what_it_may_not_hold_and_for_having_no_name()
 }
 
 #[test]
+fn a_family_with_two_names_is_refused_invalid() {
+    let mut tail = Reply::new();
+    tail.put_text(tag::M_NAME, "first").unwrap();
+    tail.put_text(tag::M_NAME, "second").unwrap();
+    assert_eq!(
+        refused(family_of(&tail).as_bytes()),
+        (
+            R_INVALID,
+            "a metric family has more than one name".to_string()
+        )
+    );
+}
+
+#[test]
+fn a_family_with_two_help_records_is_refused_invalid_even_when_the_first_is_empty() {
+    let mut tail = Reply::new();
+    tail.put_text(tag::M_NAME, "g").unwrap();
+    tail.put_text(tag::M_HELP, "").unwrap();
+    tail.put_text(tag::M_HELP, "second").unwrap();
+    assert_eq!(
+        refused(family_of(&tail).as_bytes()),
+        (
+            R_INVALID,
+            "a metric family has more than one help record".to_string()
+        )
+    );
+}
+
+#[test]
+fn a_family_accepts_a_late_name_with_optional_help() {
+    let sample = SampleRec {
+        value: 1.0,
+        bound: f64::NAN,
+        ts_ms: 0,
+        role: SAMPLE_VALUE,
+        _r: 0,
+    };
+    for (help, expected) in [
+        (None, "# TYPE g gauge\ng 1\n"),
+        (Some(""), "# TYPE g gauge\ng 1\n"),
+        (Some("help"), "# HELP g help\n# TYPE g gauge\ng 1\n"),
+    ] {
+        let mut tail = Reply::new();
+        tail.put_pod_tail(tag::M_SAMPLE, &sample, &[]).unwrap();
+        if let Some(help) = help {
+            tail.put_text(tag::M_HELP, help).unwrap();
+        }
+        tail.put_text(tag::M_NAME, "g").unwrap();
+        let body = render(SCOPE_HOOKS, family_of(&tail).as_bytes()).unwrap();
+        assert_eq!(body.as_slice(), expected.as_bytes());
+    }
+}
+
+#[test]
 fn a_sample_is_refused_invalid_for_what_it_may_not_hold_and_for_an_unknown_role() {
     let sample = SampleRec {
         value: 1.0,
