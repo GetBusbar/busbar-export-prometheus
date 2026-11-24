@@ -26,11 +26,18 @@ pub(super) fn identifier(out: &mut SecureVec, bytes: &[u8], colon: bool) -> bool
             || (colon && b == b':')
             || (!first && b.is_ascii_digit())
     };
-    if bytes.iter().enumerate().all(|(i, &b)| legal(b, i == 0)) {
+    let Some(invalid) = bytes
+        .iter()
+        .enumerate()
+        .position(|(i, &b)| !legal(b, i == 0))
+    else {
         return false;
-    }
-    let mut first = true;
-    for chunk in bytes.utf8_chunks() {
+    };
+    // The accepted prefix is ASCII, so the first invalid byte starts a new character or chunk.
+    let (prefix, rest) = bytes.split_at(invalid);
+    out.extend_from_slice(prefix);
+    let mut first = prefix.is_empty();
+    for chunk in rest.utf8_chunks() {
         for c in chunk.valid().chars() {
             let kept = u8::try_from(c).ok().filter(|&b| legal(b, first));
             out.extend_from_slice(&[kept.unwrap_or(b'_')]);

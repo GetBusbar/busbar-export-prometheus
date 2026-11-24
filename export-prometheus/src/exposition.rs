@@ -19,13 +19,15 @@ use crate::encoding::{identifier, number, text, HELP, LABEL, VERBATIM};
 
 const TOO_LARGE: &str = "the rendered snapshot exceeds the export answer limit";
 
+/// The slot index width of the bound cache.
+const BOUND_SLOT_BITS: u32 = 4;
 /// How many bounds the view remembers (one slot each, picked by the bound's bits).
-const BOUNDS: usize = 16;
+const BOUNDS: usize = 1 << BOUND_SLOT_BITS;
 
-/// The slot of `bits` (a bound's IEEE bits): a Fibonacci hash of them, folded into [`BOUNDS`].
+/// The slot of `bits` (a bound's IEEE bits): the high bits of the Fibonacci hash. The low bits
+/// only depend on the low bits of the input, which are often zero for histogram bounds.
 fn bound_slot(bits: u64) -> usize {
-    let mixed = bits.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
-    usize::try_from(mixed).unwrap_or(0) % BOUNDS
+    (bits.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (u64::BITS - BOUND_SLOT_BITS)) as usize
 }
 
 /// A text of the view: lent by the snapshot, or a range of the view's own buffer.
@@ -42,9 +44,27 @@ struct Family<'a> {
     samples: Range<usize>,
 }
 
+/// What a sample role adds to its family's name.
+pub(crate) enum Suffix {
+    None,
+    Bucket,
+    Sum,
+    Count,
+}
+
+impl Suffix {
+    const fn as_bytes(&self) -> &'static [u8] {
+        match self {
+            Self::None => b"",
+            Self::Bucket => b"_bucket",
+            Self::Sum => b"_sum",
+            Self::Count => b"_count",
+        }
+    }
+}
+
 struct Sample {
-    /// What its role adds to its family's name: `_bucket`, `_sum`, `_count`, or nothing.
-    suffix: &'static str,
+    suffix: Suffix,
     labels: Range<usize>,
     /// Its value, a range of the view's own buffer.
     value: Range<usize>,
@@ -170,23 +190,16 @@ impl<'a> Snapshot<'a> {
     /// same few.
     pub(crate) fn bound(&mut self, key: &'static str, bound: f64) {
         let bits = bound.to_bits();
-        let slot = bound_slot(bits);
-        let known = self
-            .bounds
-            .get(slot)
-            .copied()
-            .flatten()
-            .filter(|(b, _)| *b == bits);
-        let value = if let Some((_, value)) = known {
-            value
-        } else {
-            let from = self.held.len();
-            number(&mut self.held, bound);
-            let value = (from, self.held.len());
-            if let Some(held) = self.bounds.get_mut(slot) {
-                *held = Some((bits, value));
+        let cached = &mut self.bounds[bound_slot(bits)];
+        let value = match *cached {
+            Some((cached_bits, value)) if cached_bits == bits => value,
+            _ => {
+                let from = self.held.len();
+                number(&mut self.held, bound);
+                let value = (from, self.held.len());
+                *cached = Some((bits, value));
+                value
             }
-            value
         };
         let key = Text::Lent(key.as_bytes());
         self.labels.push((key, Text::Held(value.0, value.1)));
@@ -194,7 +207,7 @@ impl<'a> Snapshot<'a> {
 
     /// A sample over the labels added since the last one; `suffix` is what its role adds to its
     /// family's name.
-    pub(crate) fn sample(&mut self, suffix: &'static str, value: f64) {
+    pub(crate) fn sample(&mut self, suffix: Suffix, value: f64) {
         let labels = self.samples.last().map_or(0, |s| s.labels.end)..self.labels.len();
         let from = self.held.len();
         number(&mut self.held, value);
@@ -252,8 +265,10 @@ impl<'a> Snapshot<'a> {
     ) -> impl Iterator<Item = (&'s [u8], &'s [u8])> {
         self.labels[self.samples[s].labels.clone()]
             .iter()
-            .map(|&(key, value)| (self.get(key), self.get(value)))
-            .filter(move |&(key, _)| Some(key) != aside)
+            .filter_map(move |&(key, value)| {
+                let key = self.get(key);
+                (Some(key) != aside).then(|| (key, self.get(value)))
+            })
     }
 
     /// Every block of the exposition in order, handed to `each` as its families and its samples.
@@ -367,5 +382,24 @@ impl<'a> Snapshot<'a> {
         self.write(&mut rest);
         debug_assert!(rest.0.is_empty(), "the rendering is the size counted");
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Snapshot;
+
+    #[test]
+    fn repeated_integral_histogram_bounds_reuse_their_text() {
+        let mut view = Snapshot::with_capacity(true, 0, 0, 8);
+        let bounds = [1.0, 2.0, 4.0, 8.0];
+        for bound in bounds {
+            view.bound("le", bound);
+        }
+        let stored = view.held.len();
+        for bound in bounds {
+            view.bound("le", bound);
+        }
+        assert_eq!(view.held.len(), stored);
     }
 }
