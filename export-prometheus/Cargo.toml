@@ -29,8 +29,6 @@ foldhash = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 # Schema validation in tests, through testing/settings/integer_token.rs only (no test names serde_json).
 jsonschema = { workspace = true }
-# The canary allocation watch (`ffi::test_watch`) the custody tests count with. Test-only.
-busbar-plugin-sdk = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true
