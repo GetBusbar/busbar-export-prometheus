@@ -6,6 +6,10 @@ kind = "export"
 [image]
 former_names = ["prometheus"]
 
+# R131: no `unsafe` and no raw back door in test-reachable code (was tests/abi_scan.rs).
+[source]
+dir = "../.."
+
 # M_RENDER only (1 << 1); D_STREAMS (0x0180) states the metrics stream (STREAM_METRICS = 0).
 [describe]
 name = "busbar-export-prometheus"
