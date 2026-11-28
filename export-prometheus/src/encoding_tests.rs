@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Protocol tests transferred from the core recorder to the owning exporter.
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::secure::SecureVec;
 use metrics_exporter_prometheus::formatting as reference;
 
 use super::encoding::{identifier, text, HELP, LABEL};

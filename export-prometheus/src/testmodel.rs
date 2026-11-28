@@ -70,7 +70,7 @@ pub(crate) fn part<'a>(
 /// A plain value sample.
 pub(crate) fn value<'a>(value: f64, labels: &[(&'a str, &'a str)]) -> Sample<'a> {
     part(
-        busbar_plugin_abi::export::SAMPLE_VALUE,
+        busbar_plugin_sdk::export::SAMPLE_VALUE,
         value,
         f64::NAN,
         labels,
@@ -79,9 +79,9 @@ pub(crate) fn value<'a>(value: f64, labels: &[(&'a str, &'a str)]) -> Sample<'a>
 
 /// The snapshot records of `families` (IF §8.5), laid out as core's encoder writes them: per family
 /// M_NAME, M_HELP when there is one, then one M_SAMPLE per sample with its M_LABEL pairs.
-pub(crate) fn records(families: &[Family<'_>]) -> busbar_plugin_abi::records::Reply {
-    use busbar_plugin_abi::export::{tag, FamilyRec, SampleRec};
-    use busbar_plugin_abi::records::{Reply, Writer};
+pub(crate) fn records(families: &[Family<'_>]) -> busbar_plugin_sdk::records::Reply {
+    use busbar_plugin_sdk::export::{tag, FamilyRec, SampleRec};
+    use busbar_plugin_sdk::records::{Reply, Writer};
     let mut out = Reply::new();
     for f in families {
         let mut tail = Reply::new();

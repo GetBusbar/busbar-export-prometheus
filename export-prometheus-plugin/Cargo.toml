@@ -23,7 +23,7 @@ dropped-in = []
 [dependencies]
 # THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-export-prometheus = { path = "../export-prometheus" }
-busbar-plugin-abi = { workspace = true }
+busbar-plugin-sdk = { workspace = true }
 
 [lints]
 workspace = true

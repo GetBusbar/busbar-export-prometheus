@@ -77,13 +77,13 @@ mod testmodel;
 
 use std::future::Future;
 
-use busbar_plugin_abi::export::{tag, M_RENDER, SCOPE_HOOKS, SCOPE_METRICS, STREAM_METRICS};
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::need::ChainBytes;
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{Out, Writer};
-use busbar_plugin_abi::types::Bytes;
-use busbar_plugin_abi::{host::Host, Export};
+use busbar_plugin_sdk::export::{tag, M_RENDER, SCOPE_HOOKS, SCOPE_METRICS, STREAM_METRICS};
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::need::ChainBytes;
+use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_sdk::records::{Out, Writer};
+use busbar_plugin_sdk::types::Bytes;
+use busbar_plugin_sdk::{host::Host, Export};
 
 /// The operator settings schema published in the plugin's describe (D_SCHEMA).
 pub const SETTINGS_SCHEMA: &str = include_str!("../settings.schema.json");
@@ -177,4 +177,4 @@ const fn content_type(scope: u32) -> &'static str {
 
 // The header a linked build registers and the cdylib crate exports (IF §7.7). `prometheus` is the word an
 // operator wrote before the plugin had a name of its own, so it stays a former name.
-busbar_plugin_abi::plugin!(Export, Prometheus, former_names: "prometheus");
+busbar_plugin_sdk::plugin!(Export, Prometheus, former_names: "prometheus");

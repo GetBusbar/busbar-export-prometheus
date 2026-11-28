@@ -7,7 +7,7 @@
 //! byte for byte to the reference renderer (`crate::reference_render`); the rest are the sink's own
 //! statements about order, names, labels and the 1.5.5 layouts.
 
-use busbar_plugin_abi::export::{
+use busbar_plugin_sdk::export::{
     FAMILY_COUNTER, FAMILY_GAUGE, FAMILY_HISTOGRAM, FAMILY_SUMMARY, SAMPLE_BUCKET, SAMPLE_COUNT,
     SAMPLE_QUANTILE, SAMPLE_SUM, SAMPLE_VALUE, SCOPE_HOOKS, SCOPE_METRICS,
 };

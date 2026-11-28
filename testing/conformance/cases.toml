@@ -1,0 +1,39 @@
+# Conformance cases for busbar-export-prometheus (format busbar.conformance.cases/1), run in CI by
+# busbar-plugin-conformance against the built image.
+format = "busbar.conformance.cases/1"
+kind = "export"
+
+[image]
+former_names = ["prometheus"]
+
+[describe]
+name = "busbar-export-prometheus"
+
+[[open]]
+name = "the current bag opens"
+settings = { buffer_seconds = 60, key_gauge_limit = 2000 }
+expect = "ok"
+
+[[open]]
+name = "zero retention is refused"
+settings = { buffer_seconds = 0 }
+expect = "config"
+code = "R_CONFIG"
+text = "buffer_seconds"
+
+[[open]]
+name = "an unknown setting is refused"
+settings = { buffer_seconds = 60, nope = 1 }
+expect = "config"
+code = "R_CONFIG"
+text = "nope"
+
+# A pull exporter keeps the provided `deliver`, so the suite's push arm expects REFUSED R_UNSUPPORTED from it.
+[[export]]
+name = "the export suite over the current bag"
+settings = { buffer_seconds = 60, key_gauge_limit = 2000 }
+
+[[migrate]]
+name = "the current bag migrates to itself with nothing written"
+bag = { buffer_seconds = 60, key_gauge_limit = 2000 }
+expect = { settled = {} }

@@ -8,7 +8,7 @@
 //! renders them from where they are.
 use std::io::Write as _;
 
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::secure::SecureVec;
 
 /// The bytes a label value escapes.
 pub(super) const LABEL: &[u8] = b"\n\\\"";

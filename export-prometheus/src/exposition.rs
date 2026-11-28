@@ -12,10 +12,10 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::ops::Range;
 
-use busbar_plugin_abi::export::{FAMILY_COUNTER, FAMILY_GAUGE, FAMILY_HISTOGRAM, FAMILY_SUMMARY};
-use busbar_plugin_abi::fail::failed::F_LIMIT;
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::export::{FAMILY_COUNTER, FAMILY_GAUGE, FAMILY_HISTOGRAM, FAMILY_SUMMARY};
+use busbar_plugin_sdk::fail::failed::F_LIMIT;
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::secure::SecureVec;
 
 use crate::encoding::{identifier, number, text, HELP, LABEL, VERBATIM};
 

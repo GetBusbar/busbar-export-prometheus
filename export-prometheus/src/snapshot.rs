@@ -10,14 +10,14 @@
 //! (`_bucket`, `_sum`, `_count`), spells the bucket bound as `le` and the quantile as `quantile`, and
 //! writes every number as a scrape reads it.
 
-use busbar_plugin_abi::export::{
+use busbar_plugin_sdk::export::{
     tag, FamilyRec, SampleRec, SAMPLE_BUCKET, SAMPLE_COUNT, SAMPLE_QUANTILE, SAMPLE_SUM,
     SAMPLE_VALUE, SCOPE_HOOKS, SCOPE_METRICS,
 };
-use busbar_plugin_abi::fail::refused::R_INVALID;
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::records::{Rec, Records};
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::fail::refused::R_INVALID;
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::records::{Rec, Records};
+use busbar_plugin_sdk::secure::SecureVec;
 
 use crate::exposition::Snapshot;
 

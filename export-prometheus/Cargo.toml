@@ -17,7 +17,7 @@ crate-type = ["rlib"]
 [dependencies]
 # The ONE busbar crate a plugin names: the MIN-3 interface (IF §1, rule 1a). Pinned by git rev to the
 # busbar commit in `.busbar-ref`.
-busbar-plugin-abi = { workspace = true }
+busbar-plugin-sdk = { workspace = true }
 # The settings shape this sink validates (`buffer_seconds`, `key_gauge_limit`) is parsed with serde so
 # its refusals read exactly as the configuration's own settings errors always have.
 serde = { workspace = true }
@@ -31,7 +31,6 @@ metrics-exporter-prometheus = { workspace = true }
 jsonschema = { workspace = true }
 # The plugin test facade (SDK-SAFE-TEST-HOST) and the conformance suites (IF §14): the package's only
 # busbar dev-dependency (rule 1b). R131's scan over this repository is `tests/abi_scan.rs`.
-busbar-plugin-test = { workspace = true }
 
 [lints]
 workspace = true

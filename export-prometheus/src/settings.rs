@@ -10,8 +10,8 @@
 //! the recorder they describe is the host's, which takes both from the instance's settings through
 //! the schema's `x-busbar-recorder` marks.
 
-use busbar_plugin_abi::fail::refused::R_CONFIG;
-use busbar_plugin_abi::fail::Fail;
+use busbar_plugin_sdk::fail::refused::R_CONFIG;
+use busbar_plugin_sdk::fail::Fail;
 
 /// The `settings:` an operator writes for this sink, field for field the configuration grammar's shape.
 #[derive(serde::Deserialize)]
