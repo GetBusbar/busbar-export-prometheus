@@ -29,8 +29,8 @@ foldhash = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 # Schema validation in tests, through testing/settings/integer_token.rs only (no test names serde_json).
 jsonschema = { workspace = true }
-# The plugin test facade (SDK-SAFE-TEST-HOST) and the conformance suites (IF §14): the package's only
-# busbar dev-dependency (rule 1b). R131's scan over this repository is `tests/abi_scan.rs`.
+# The canary allocation watch (`ffi::test_watch`) the custody tests count with. Test-only.
+busbar-plugin-sdk = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

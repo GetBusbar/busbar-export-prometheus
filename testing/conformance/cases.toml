@@ -6,8 +6,16 @@ kind = "export"
 [image]
 former_names = ["prometheus"]
 
+# M_RENDER only (1 << 1); D_STREAMS (0x0180) states the metrics stream (STREAM_METRICS = 0).
 [describe]
 name = "busbar-export-prometheus"
+version = "1.6.0"
+schema = true
+methods = 2
+
+[[describe.items]]
+tag = 384
+body = { hex = "00" }
 
 [[open]]
 name = "the current bag opens"

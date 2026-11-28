@@ -27,6 +27,3 @@ busbar-plugin-sdk = { workspace = true }
 
 [lints]
 workspace = true
-
-[package.metadata.busbar.test-artifacts]
-cdylib = ["BUSBAR_PLUGIN_CDYLIB"]
