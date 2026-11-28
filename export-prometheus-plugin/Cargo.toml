@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "busbar-export-prometheus-plugin"
+version = "1.6.0"
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "First-party signed kind:export plugin cdylib: the prometheus export sink (`module: prometheus`), packaged as a droppable busbar plugin. Drop the signed tarball into `plugins/` and name it from an `export.<name>.module: prometheus` block."
+license.workspace = true
+
+[lib]
+# cdylib: the DROPPED-IN image, exporting `busbar_plugin` (a signed tarball in `plugins/`), the one place
+# that symbol is emitted. rlib: so a test can name this crate.
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# THE DROPPED-IN EXPORT: `export!` emits the one C symbol `busbar_plugin`, and ONLY the dropped-in cdylib may
+# export it (compiled in = dropped in, one table: a busbar build that links this crate as a row, alone or
+# beside others, must carry no symbol, or two in one binary multiply define it under `lto = "fat"`). OFF by
+# default; CI's release cdylib step turns it on for the shipped artifact.
+dropped-in = []
+
+[dependencies]
+# THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
+busbar-export-prometheus = { path = "../export-prometheus" }
+busbar-plugin-sdk = { workspace = true }
+
+[dev-dependencies]
+# The wire golden recorder (tests/golden) needs the logic crate's `golden` feature: the SDK's host side.
+busbar-export-prometheus = { path = "../export-prometheus", features = ["golden"] }
+
+[lints]
+workspace = true
