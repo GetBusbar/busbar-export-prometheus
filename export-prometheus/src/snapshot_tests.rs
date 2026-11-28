@@ -8,7 +8,7 @@ use busbar_plugin_sdk::export::{
     tag, FamilyRec, SampleRec, FAMILY_GAUGE, SAMPLE_VALUE, SCOPE_HOOKS, SCOPE_METRICS,
 };
 use busbar_plugin_sdk::fail::refused::R_INVALID;
-use busbar_plugin_sdk::records::Reply;
+use busbar_plugin_sdk::records::{Reply, Writer};
 
 use crate::snapshot::render;
 use crate::testmodel::{family, records, value, Sample};
