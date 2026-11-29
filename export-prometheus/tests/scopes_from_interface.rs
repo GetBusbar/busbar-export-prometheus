@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The sink states its scopes through the export interface (`D_SCOPE` with `export::SCOPE_*`): it holds no
+//! The sink states its scopes through the export interface (`D_SCOPE`, written by `scope(Scope::..)`): it holds no
 //! private scope number or scope table of its own.
 
 use std::path::Path;
@@ -32,8 +32,8 @@ fn no_source_holds_a_private_scope_number() {
 #[test]
 fn every_scope_is_the_interfaces_and_an_undeclared_one_answers_empty() {
     let snapshot = source("snapshot.rs");
-    assert!(snapshot.contains("SCOPE_METRICS =>") && snapshot.contains("SCOPE_HOOKS =>"));
+    assert!(snapshot.contains("Scope::METRICS =>") && snapshot.contains("Scope::HOOKS =>"));
     assert!(snapshot.contains("_ => return Ok(SecureVec::new())"));
     let lib = source("lib.rs");
-    assert!(lib.contains("tag::D_SCOPE"));
+    assert!(lib.contains(".scope(Scope::METRICS") && lib.contains(".scope(Scope::HOOKS"));
 }

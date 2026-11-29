@@ -14,7 +14,7 @@ use busbar_plugin_sdk::export::{
 
 use crate::reference_render;
 use crate::testmodel::{
-    family, part, records, scrape, value, Family, MetricFamily, MetricSample, Sample,
+    family, part, render, scrape, value, Family, MetricFamily, MetricSample, Sample,
 };
 
 /// A family kind core does not name: rendered `untyped`.
@@ -351,12 +351,11 @@ fn declared(families: &[Family<'_>], numbers: &[(f64, String)]) -> Vec<MetricFam
 /// exactly its own size.
 fn same(families: &[Family<'_>], numbers: &[(f64, String)]) {
     let model = declared(families, numbers);
-    let bytes = records(families);
     for (scope, reference) in [
         (SCOPE_METRICS, reference_render::render_owned(&model)),
         (SCOPE_HOOKS, reference_render::render_hooks_owned(&model)),
     ] {
-        let body = crate::snapshot::render(scope, bytes.as_bytes()).expect("renders");
+        let body = render(scope, families).expect("renders");
         assert_eq!(
             std::str::from_utf8(body.as_slice()).expect("the exposition is text"),
             &*reference,

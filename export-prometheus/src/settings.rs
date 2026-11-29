@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE SETTINGS: `open` and `check` both read the operator's bag through [`check`], so one reading
+//! THE SETTINGS: `open` (and `check`, which opens) read the operator's bag through [`check`], so one reading
 //! serves the boot, a reload and an admin install.
 //!
 //! Every bag this sink ever accepted is the current one (`buffer_seconds`, `key_gauge_limit`), so
@@ -10,8 +10,7 @@
 //! the recorder they describe is the host's, which takes both from the instance's settings through
 //! the schema's `x-busbar-recorder` marks.
 
-use busbar_plugin_sdk::fail::refused::R_CONFIG;
-use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::typed::{refused::R_CONFIG, Fail};
 
 /// The `settings:` an operator writes for this sink, field for field the configuration grammar's shape.
 #[derive(serde::Deserialize)]

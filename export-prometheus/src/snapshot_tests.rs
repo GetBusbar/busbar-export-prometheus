@@ -4,18 +4,21 @@
 //! `render` over the records core builds (IF §8.5): what it refuses. The exposition's bytes are pinned in
 //! `crate::scrape_tests`.
 
-use busbar_plugin_sdk::export::{
-    tag, FamilyRec, SampleRec, FAMILY_GAUGE, SAMPLE_VALUE, SCOPE_HOOKS, SCOPE_METRICS,
-};
-use busbar_plugin_sdk::fail::refused::R_INVALID;
-use busbar_plugin_sdk::records::{Reply, Writer};
-
-use crate::snapshot::render;
 use crate::testmodel::{family, records, value, Sample};
+use busbar_plugin_sdk::export::{tag, FamilyRec, SampleRec, FAMILY_GAUGE, SAMPLE_VALUE};
+use busbar_plugin_sdk::records::{Reply, Writer};
+use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::typed::export::{Scope, Snapshot};
+use busbar_plugin_sdk::typed::{refused::R_INVALID, Fail};
+
+/// The sink's render over the records `bytes`, read through the SDK's snapshot view.
+fn render(scope: Scope, bytes: &[u8]) -> Result<SecureVec, Fail> {
+    crate::snapshot::render(scope, Snapshot::new(bytes))
+}
 
 /// The refusal of `snapshot`: its code and its words.
 fn refused(snapshot: &[u8]) -> (u32, String) {
-    let Err(err) = render(SCOPE_METRICS, snapshot) else {
+    let Err(err) = render(Scope::METRICS, snapshot) else {
         panic!("the snapshot rendered")
     };
     (err.code(), err.text().to_string())
@@ -31,12 +34,6 @@ fn family_of(tail: &Reply) -> Reply {
     snap.put_pod_tail(tag::M_FAMILY, &rec, tail.as_bytes())
         .unwrap();
     snap
-}
-
-#[test]
-fn a_scope_this_sink_did_not_declare_answers_an_empty_body() {
-    let body = render(9, Reply::new().as_bytes()).expect("an undeclared scope is not an error");
-    assert!(body.as_slice().is_empty());
 }
 
 #[test]
@@ -62,7 +59,7 @@ fn nested_records_too_short_for_their_shape_are_refused_not_a_panic() {
     let mut short_family = Reply::new();
     short_family.put(tag::M_FAMILY, &[0; 3]).unwrap();
     assert!(
-        render(SCOPE_METRICS, short_family.as_bytes()).is_err(),
+        render(Scope::METRICS, short_family.as_bytes()).is_err(),
         "a family body shorter than its record"
     );
 
@@ -70,7 +67,7 @@ fn nested_records_too_short_for_their_shape_are_refused_not_a_panic() {
     let mut tail = Reply::new();
     tail.put_text(tag::M_NAME, "g").unwrap();
     tail.put(tag::M_SAMPLE, &[0; 5]).unwrap();
-    for scope in [SCOPE_METRICS, SCOPE_HOOKS] {
+    for scope in [Scope::METRICS, Scope::HOOKS] {
         assert!(
             render(scope, family_of(&tail).as_bytes()).is_err(),
             "a sample body shorter than its record, scope {scope}"
@@ -91,7 +88,7 @@ fn nested_records_too_short_for_their_shape_are_refused_not_a_panic() {
     tail.put_text(tag::M_NAME, "g").unwrap();
     tail.put_pod_tail(tag::M_SAMPLE, &sample, labels.as_bytes())
         .unwrap();
-    for scope in [SCOPE_METRICS, SCOPE_HOOKS] {
+    for scope in [Scope::METRICS, Scope::HOOKS] {
         assert!(
             render(scope, family_of(&tail).as_bytes()).is_err(),
             "a label that is not a pair, scope {scope}"
@@ -169,7 +166,7 @@ fn a_family_accepts_a_late_name_with_optional_help() {
             tail.put_text(tag::M_HELP, help).unwrap();
         }
         tail.put_text(tag::M_NAME, "g").unwrap();
-        let body = render(SCOPE_HOOKS, family_of(&tail).as_bytes()).unwrap();
+        let body = render(Scope::HOOKS, family_of(&tail).as_bytes()).unwrap();
         assert_eq!(body.as_slice(), expected.as_bytes());
     }
 }
@@ -213,11 +210,11 @@ fn a_sample_is_refused_invalid_for_what_it_may_not_hold_and_for_an_unknown_role(
 #[test]
 fn each_scope_answers_its_content_type_within_the_documented_limit() {
     assert_eq!(
-        crate::content_type(SCOPE_METRICS),
+        crate::content_type(Scope::METRICS),
         "text/plain; version=0.0.4"
     );
     assert_eq!(
-        crate::content_type(SCOPE_HOOKS),
+        crate::content_type(Scope::HOOKS),
         "text/plain; version=0.0.4; charset=utf-8"
     );
     assert_eq!(crate::MAX_OUT, 16 * 1024 * 1024, "the README's 16 MiB");

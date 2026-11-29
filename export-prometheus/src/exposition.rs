@@ -12,10 +12,8 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::ops::Range;
 
-use busbar_plugin_sdk::export::{FAMILY_COUNTER, FAMILY_GAUGE, FAMILY_HISTOGRAM, FAMILY_SUMMARY};
-use busbar_plugin_sdk::fail::failed::F_LIMIT;
-use busbar_plugin_sdk::fail::Fail;
-use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::typed::export::FamilyKind;
+use busbar_plugin_sdk::typed::{failed::F_LIMIT, Fail, SecureVec};
 
 use crate::encoding::{identifier, number, text, HELP, LABEL, VERBATIM};
 
@@ -39,7 +37,7 @@ enum Text<'a> {
 }
 
 struct Family<'a> {
-    kind: u32,
+    kind: FamilyKind,
     name: Text<'a>,
     help: Option<Text<'a>>,
     samples: Range<usize>,
@@ -57,12 +55,12 @@ struct Sample {
 /// distributions, then any other), and the label it sets aside from its series: a histogram's
 /// `le`, a summary's `quantile`. Other kinds (and a caller's own `quantile` on a histogram, `le`
 /// on a summary) key on every label.
-const fn kind(kind: u32) -> (&'static str, u8, Option<&'static [u8]>) {
+const fn kind(kind: FamilyKind) -> (&'static str, u8, Option<&'static [u8]>) {
     match kind {
-        FAMILY_COUNTER => ("counter", 0, None),
-        FAMILY_GAUGE => ("gauge", 1, None),
-        FAMILY_HISTOGRAM => ("histogram", 2, Some(b"le")),
-        FAMILY_SUMMARY => ("summary", 2, Some(b"quantile")),
+        FamilyKind::Counter => ("counter", 0, None),
+        FamilyKind::Gauge => ("gauge", 1, None),
+        FamilyKind::Histogram => ("histogram", 2, Some(b"le")),
+        FamilyKind::Summary => ("summary", 2, Some(b"quantile")),
         _ => ("untyped", 3, None),
     }
 }
@@ -249,7 +247,7 @@ impl<'a> Snapshot<'a> {
 
     /// A family over the samples added since the last one. An empty help is no help (core writes
     /// one for every family).
-    pub(crate) fn family(&mut self, kind: u32, name: &'a [u8], help: Option<&'a [u8]>) {
+    pub(crate) fn family(&mut self, kind: FamilyKind, name: &'a [u8], help: Option<&'a [u8]>) {
         let whole = self.whole;
         let name = self.spelled(name, |out, bytes| {
             if whole {
@@ -436,7 +434,7 @@ impl<'a> Snapshot<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Count, Sink, Snapshot, FAMILY_GAUGE, F_LIMIT};
+    use super::{Count, FamilyKind, Sink, Snapshot, F_LIMIT};
 
     #[test]
     fn count_saturates_on_overflow() {
@@ -458,7 +456,7 @@ mod tests {
         let snapshot = || {
             let mut view = Snapshot::with_capacity(true, 1, 1, 0);
             view.sample("", 1.0);
-            view.family(FAMILY_GAUGE, b"temperature", None);
+            view.family(FamilyKind::Gauge, b"temperature", None);
             view
         };
         let expected = b"# TYPE temperature gauge\ntemperature 1\n\n";
