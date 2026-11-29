@@ -24,6 +24,8 @@ serde = { workspace = true }
 sonic-rs = { workspace = true }
 
 [dev-dependencies]
+# The wire golden recorder (tests/golden) drives this image through its real entries over the host side.
+busbar-plugin-sdk = { workspace = true, features = ["host"] }
 # The fleet map hasher, seeded by the hash-order determinism test.
 foldhash = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
