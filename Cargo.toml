@@ -30,7 +30,7 @@ members = [
 # Template check 4 (SDK-SAFE-TEST-HOST r7 10.6): every member feature named test* or forwarding to a
 # contract test feature or to the loader or the facade. None: no member declares a feature.
 [workspace.metadata.busbar]
-test-only-features = []
+test-only-features = ["busbar-export-prometheus/golden"]
 
 [workspace.package]
 edition = "2021"

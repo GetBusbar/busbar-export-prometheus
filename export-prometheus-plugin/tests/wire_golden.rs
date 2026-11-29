@@ -240,7 +240,7 @@ fn malformed() -> Vec<Vec<u8>> {
 
 #[test]
 fn the_wire_is_the_recorded_golden() {
-    let plugin = &busbar_export_prometheus::PLUGIN;
+    let plugin = &busbar_export_prometheus_plugin::PLUGIN;
     let mut snapshots: Vec<Vec<u8>> = vec![Vec::new(), typical(), not_utf8(), collide()];
     snapshots.extend(malformed());
     let mut renders = Vec::new();

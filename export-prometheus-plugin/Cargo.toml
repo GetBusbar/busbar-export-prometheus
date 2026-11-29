@@ -25,5 +25,9 @@ dropped-in = []
 busbar-export-prometheus = { path = "../export-prometheus" }
 busbar-plugin-sdk = { workspace = true }
 
+[dev-dependencies]
+# The wire golden recorder (tests/golden) needs the logic crate's `golden` feature: the SDK's host side.
+busbar-export-prometheus = { path = "../export-prometheus", features = ["golden"] }
+
 [lints]
 workspace = true
