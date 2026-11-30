@@ -70,7 +70,7 @@ fn nested_records_too_short_for_their_shape_are_refused_not_a_panic() {
     for scope in [Scope::METRICS, Scope::HOOKS] {
         assert!(
             render(scope, family_of(&tail).as_bytes()).is_err(),
-            "a sample body shorter than its record, scope {scope}"
+            "a sample body shorter than its record, scope {scope:?}"
         );
     }
 
@@ -91,7 +91,7 @@ fn nested_records_too_short_for_their_shape_are_refused_not_a_panic() {
     for scope in [Scope::METRICS, Scope::HOOKS] {
         assert!(
             render(scope, family_of(&tail).as_bytes()).is_err(),
-            "a label that is not a pair, scope {scope}"
+            "a label that is not a pair, scope {scope:?}"
         );
     }
 }
