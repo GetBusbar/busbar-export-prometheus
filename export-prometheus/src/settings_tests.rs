@@ -8,7 +8,7 @@
 #[path = "../../testing/settings/integer_token.rs"]
 mod settings_profile;
 
-use busbar_plugin_abi::fail::refused::R_CONFIG;
+use busbar_plugin_sdk::typed::refused::R_CONFIG;
 
 use crate::settings::check;
 

@@ -7,14 +7,14 @@
 //! byte for byte to the reference renderer (`crate::reference_render`); the rest are the sink's own
 //! statements about order, names, labels and the 1.5.5 layouts.
 
-use busbar_plugin_abi::export::{
+use busbar_plugin_sdk::export::{
     FAMILY_COUNTER, FAMILY_GAUGE, FAMILY_HISTOGRAM, FAMILY_SUMMARY, SAMPLE_BUCKET, SAMPLE_COUNT,
     SAMPLE_QUANTILE, SAMPLE_SUM, SAMPLE_VALUE, SCOPE_HOOKS, SCOPE_METRICS,
 };
 
 use crate::reference_render;
 use crate::testmodel::{
-    family, part, records, scrape, value, Family, MetricFamily, MetricSample, Sample,
+    family, part, render, scrape, value, Family, MetricFamily, MetricSample, Sample,
 };
 
 /// A family kind core does not name: rendered `untyped`.
@@ -351,12 +351,11 @@ fn declared(families: &[Family<'_>], numbers: &[(f64, String)]) -> Vec<MetricFam
 /// exactly its own size.
 fn same(families: &[Family<'_>], numbers: &[(f64, String)]) {
     let model = declared(families, numbers);
-    let bytes = records(families);
     for (scope, reference) in [
         (SCOPE_METRICS, reference_render::render_owned(&model)),
         (SCOPE_HOOKS, reference_render::render_hooks_owned(&model)),
     ] {
-        let body = crate::snapshot::render(scope, bytes.as_bytes()).expect("renders");
+        let body = render(scope, families).expect("renders");
         assert_eq!(
             std::str::from_utf8(body.as_slice()).expect("the exposition is text"),
             &*reference,

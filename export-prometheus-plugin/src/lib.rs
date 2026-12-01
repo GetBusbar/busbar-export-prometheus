@@ -10,4 +10,4 @@
 pub use busbar_export_prometheus::PLUGIN;
 
 #[cfg(feature = "dropped-in")]
-busbar_plugin_abi::export!(busbar_export_prometheus::PLUGIN);
+busbar_plugin_sdk::export!(busbar_export_prometheus::PLUGIN);

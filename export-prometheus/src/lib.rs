@@ -3,7 +3,7 @@
 
 //! THE PROMETHEUS EXPORT SINK — `export.<name>.module: prometheus`.
 //!
-//! A pull exporter on the MIN-3 export kind (IF §8.5): core builds the metric snapshot, hands it to
+//! A pull exporter on the typed export trait (IF §8.5): core builds the metric snapshot, hands it to
 //! `render` once per scrape of a scope this sink declared (`/metrics` and `/metrics/hooks`), and serves
 //! the answer on its own listener behind its own auth. The sink keeps the provided `deliver` (it
 //! declares no push stream) and holds no state.
@@ -53,6 +53,8 @@ mod scrape_tests;
 mod settings;
 #[cfg(test)]
 mod settings_tests;
+#[cfg(test)]
+mod snapshot_tests;
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -71,19 +73,11 @@ mod settings_tests;
 )]
 mod snapshot;
 #[cfg(test)]
-mod snapshot_tests;
-#[cfg(test)]
+#[path = "testmodel_tests.rs"]
 mod testmodel;
 
-use std::future::Future;
-
-use busbar_plugin_abi::export::{tag, M_RENDER, SCOPE_HOOKS, SCOPE_METRICS, STREAM_METRICS};
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::need::ChainBytes;
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{Out, Writer};
-use busbar_plugin_abi::types::Bytes;
-use busbar_plugin_abi::{host::Host, Export};
+use busbar_plugin_sdk::typed::export::{Body, Export, ExportDescribe, Scope, Snapshot, Stream};
+use busbar_plugin_sdk::typed::{Ctx, Describe, Fail, Plugin};
 
 /// The operator settings schema published in the plugin's describe (D_SCHEMA).
 pub const SETTINGS_SCHEMA: &str = include_str!("../settings.schema.json");
@@ -115,60 +109,46 @@ const RECORDER_KEY_GAUGE_LIMIT: u64 = 2000;
 /// afresh.
 pub struct Prometheus;
 
-impl Open for Prometheus {
-    fn open(
-        _h: &'static Host,
-        config: ChainBytes,
-    ) -> impl Future<Output = Result<Self, Fail>> + Send {
-        std::future::ready(config.with(settings::check).map(|()| Self))
-    }
+impl Plugin for Prometheus {
+    const SCHEMA: &'static str = SETTINGS_SCHEMA;
 
-    /// Settings only: the sink opens no connection and fetches nothing, so it states no endpoint.
-    fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
-        settings::check(config)
+    /// Settings only (`check` opens them too): the sink opens no connection and fetches nothing, so it states no
+    /// endpoint.
+    fn open(_cx: Ctx<'static>, settings: &[u8]) -> Result<Self, Fail> {
+        settings::check(settings).map(|()| Self)
     }
 
     fn describe(d: &mut Describe<'_>) {
-        d.methods(M_RENDER)
-            .schema(SETTINGS_SCHEMA)
-            .max_out(MAX_OUT as u64)
-            .item(tag::D_STREAMS, &[STREAM_METRICS as u8])
-            .item_parts(
-                tag::D_RECORDER,
-                &[
-                    &RECORDER_RETENTION_S.to_le_bytes(),
-                    &RECORDER_KEY_GAUGE_LIMIT.to_le_bytes(),
-                ],
-            );
-        // One D_SCOPE each: a `ScopeRec` (the scope, then its reserved word) and the path core mounts it at.
-        for (scope, path) in [(SCOPE_METRICS, METRICS_PATH), (SCOPE_HOOKS, HOOKS_PATH)] {
-            d.item_parts(
-                tag::D_SCOPE,
-                &[&scope.to_le_bytes(), &[0; 4], path.as_bytes()],
-            );
-        }
+        // One scope each: the path core mounts it at.
+        d.max_out(MAX_OUT as u64)
+            .streams(&[Stream::METRICS])
+            .recorder(RECORDER_RETENTION_S, RECORDER_KEY_GAUGE_LIMIT)
+            .scope(Scope::METRICS, METRICS_PATH)
+            .scope(Scope::HOOKS, HOOKS_PATH);
     }
 }
 
 impl Export for Prometheus {
+    const RENDERS: bool = true;
+
     /// The snapshot core lent, rendered as the exposition of `scope`: CONTENT_TYPE, then BODY.
     fn render(
         &self,
-        _h: &Host,
-        scope: u32,
-        snapshot: Bytes<'_>,
-        out: &mut Out<'_>,
+        _cx: Ctx<'_>,
+        scope: Scope,
+        snapshot: Snapshot<'_>,
+        out: &mut Body<'_, '_>,
     ) -> Result<(), Fail> {
-        let body = snapshot::render(scope, snapshot.get())?;
-        out.put_text(tag::CONTENT_TYPE, content_type(scope))?;
-        out.put(tag::BODY, body.as_slice())?;
+        let body = snapshot::render(scope, snapshot)?;
+        out.content_type(content_type(scope))?;
+        out.body(body.as_slice())?;
         Ok(())
     }
 }
 
 /// The content type of `scope`'s answer: `/metrics/hooks` carries a charset, `/metrics` does not.
-const fn content_type(scope: u32) -> &'static str {
-    if scope == SCOPE_HOOKS {
+fn content_type(scope: Scope) -> &'static str {
+    if scope == Scope::HOOKS {
         HOOKS_CONTENT_TYPE
     } else {
         METRICS_CONTENT_TYPE
@@ -177,4 +157,4 @@ const fn content_type(scope: u32) -> &'static str {
 
 // The header a linked build registers and the cdylib crate exports (IF §7.7). `prometheus` is the word an
 // operator wrote before the plugin had a name of its own, so it stays a former name.
-busbar_plugin_abi::plugin!(Export, Prometheus, former_names: "prometheus");
+busbar_plugin_sdk::typed_plugin!(Export, Prometheus, former_names: "prometheus");

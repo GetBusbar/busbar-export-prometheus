@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The plugin's wire, byte for byte: the golden transcript (`wire_golden.txt`) of every crossing core makes into this
+//! image (describe, check, open, every render of both scopes over typical, edge and malformed snapshots, every
+//! refusal) was recorded from the image before its port to the typed interface, and the image must answer exactly it.
+//! A changed byte fails here with the transcript.
+
+mod golden;
+
+use busbar_plugin_sdk::export::{
+    tag, FamilyRec, SampleRec, FAMILY_COUNTER, FAMILY_GAUGE, FAMILY_HISTOGRAM, FAMILY_SUMMARY,
+    SAMPLE_BUCKET, SAMPLE_COUNT, SAMPLE_QUANTILE, SAMPLE_SUM, SAMPLE_VALUE, SCOPE_HOOKS,
+    SCOPE_METRICS,
+};
+use busbar_plugin_sdk::records::{Reply, Writer};
+
+/// One sample record: its role, value and bound, then its labels (a `(tag, key, value)` each).
+fn sample(role: u32, value: f64, bound: f64, labels: &[(u16, &str, &[u8])]) -> Reply {
+    let mut tail = Reply::new();
+    for &(t, key, val) in labels {
+        tail.put_pair(t, key, val).unwrap();
+    }
+    let rec = SampleRec {
+        value,
+        bound,
+        ts_ms: 7,
+        role,
+        _r: 0,
+    };
+    let mut out = Reply::new();
+    out.put_pod_tail(tag::M_SAMPLE, &rec, tail.as_bytes())
+        .unwrap();
+    out
+}
+
+/// One family record of `kind` over `parts` (each a ready nested record).
+fn family(kind: u32, parts: &[&Reply]) -> Reply {
+    let mut tail = Reply::new();
+    for part in parts {
+        tail.put_records(part).unwrap();
+    }
+    let mut out = Reply::new();
+    out.put_pod_tail(tag::M_FAMILY, &FamilyRec { kind, _r: 0 }, tail.as_bytes())
+        .unwrap();
+    out
+}
+
+fn text(t: u16, body: &[u8]) -> Reply {
+    let mut out = Reply::new();
+    out.put(t, body).unwrap();
+    out
+}
+
+fn name(n: &[u8]) -> Reply {
+    text(tag::M_NAME, n)
+}
+
+fn help(h: &[u8]) -> Reply {
+    text(tag::M_HELP, h)
+}
+
+fn join(records: &[Reply]) -> Vec<u8> {
+    let mut out = Reply::new();
+    for r in records {
+        out.put_records(r).unwrap();
+    }
+    out.as_bytes().to_vec()
+}
+
+/// A well-formed counter, gauge, histogram, summary and an unknown kind, with labels that escape and names that
+/// normalize.
+fn typical() -> Vec<u8> {
+    let l = |k: &str, v: &[u8]| (tag::M_LABEL, k.to_string(), v.to_vec());
+    let labelled = |role, value, bound, labels: Vec<(u16, String, Vec<u8>)>| {
+        let labels: Vec<(u16, &str, &[u8])> = labels
+            .iter()
+            .map(|(t, k, v)| (*t, k.as_str(), v.as_slice()))
+            .collect();
+        sample(role, value, bound, &labels)
+    };
+    join(&[
+        family(
+            FAMILY_COUNTER,
+            &[
+                &name(b"requests.total"),
+                &help(b"how many\nrequests \\ ok"),
+                &labelled(
+                    SAMPLE_VALUE,
+                    12.0,
+                    f64::NAN,
+                    vec![l("route", b"/a\"b"), l("code", b"200")],
+                ),
+                &labelled(
+                    SAMPLE_VALUE,
+                    3.0,
+                    f64::NAN,
+                    vec![l("route", b"/c"), l("co-de", b"500")],
+                ),
+            ],
+        ),
+        family(
+            FAMILY_GAUGE,
+            &[
+                &name(b"temp"),
+                &labelled(SAMPLE_VALUE, -1.5, f64::NAN, vec![]),
+                &labelled(SAMPLE_VALUE, 0.0, f64::NAN, vec![l("a", b"1")]),
+            ],
+        ),
+        family(
+            FAMILY_HISTOGRAM,
+            &[
+                &name(b"latency_seconds"),
+                &help(b"latency"),
+                &labelled(SAMPLE_BUCKET, 1.0, 0.5, vec![l("m", b"get")]),
+                &labelled(SAMPLE_BUCKET, 4.0, 1.0, vec![l("m", b"get")]),
+                &labelled(SAMPLE_BUCKET, 5.0, f64::INFINITY, vec![l("m", b"get")]),
+                &labelled(SAMPLE_SUM, 2.25, f64::NAN, vec![l("m", b"get")]),
+                &labelled(SAMPLE_COUNT, 5.0, f64::NAN, vec![l("m", b"get")]),
+            ],
+        ),
+        family(
+            FAMILY_SUMMARY,
+            &[
+                &name(b"size"),
+                &labelled(SAMPLE_QUANTILE, 10.0, 0.5, vec![]),
+                &labelled(SAMPLE_QUANTILE, 99.0, 0.99, vec![]),
+                &labelled(SAMPLE_SUM, 1000.0, f64::NAN, vec![]),
+                &labelled(SAMPLE_COUNT, 20.0, f64::NAN, vec![]),
+            ],
+        ),
+        family(
+            99,
+            &[
+                &name(b"odd name:with.colon"),
+                &labelled(SAMPLE_VALUE, 1e300, f64::NAN, vec![l("k", b"v")]),
+                &labelled(SAMPLE_VALUE, f64::NAN, f64::NAN, vec![]),
+                &labelled(SAMPLE_VALUE, f64::INFINITY, f64::NAN, vec![]),
+                &labelled(SAMPLE_VALUE, f64::NEG_INFINITY, f64::NAN, vec![]),
+                &labelled(SAMPLE_VALUE, -0.0, f64::NAN, vec![]),
+                &labelled(SAMPLE_VALUE, 9_007_199_254_740_993.0, f64::NAN, vec![]),
+                &labelled(SAMPLE_VALUE, 0.1, f64::NAN, vec![]),
+            ],
+        ),
+    ])
+}
+
+/// Names, helps and labels that are not UTF-8.
+fn not_utf8() -> Vec<u8> {
+    join(&[family(
+        FAMILY_COUNTER,
+        &[
+            &name(b"bad\xffname"),
+            &help(b"h\xc3("),
+            &sample(
+                SAMPLE_VALUE,
+                1.0,
+                f64::NAN,
+                &[
+                    (tag::M_LABEL, "k", &b"v\xe2\x82"[..]),
+                    (tag::M_LABEL, "\u{e9}key", &b"x"[..]),
+                ],
+            ),
+        ],
+    )])
+}
+
+/// Two families that normalize to one wire name, series out of order, an empty help.
+fn collide() -> Vec<u8> {
+    let s = |v, key: &'static str, val: &'static [u8]| {
+        sample(SAMPLE_VALUE, v, f64::NAN, &[(tag::M_LABEL, key, val)])
+    };
+    join(&[
+        family(
+            FAMILY_COUNTER,
+            &[
+                &name(b"a.b"),
+                &help(b""),
+                &s(1.0, "z", b"1"),
+                &s(2.0, "a", b"2"),
+            ],
+        ),
+        family(
+            FAMILY_COUNTER,
+            &[&name(b"a_b"), &help(b"second"), &s(3.0, "z", b"1")],
+        ),
+        family(FAMILY_GAUGE, &[&name(b"a_b"), &s(4.0, "q", b"1")]),
+        family(FAMILY_COUNTER, &[&name(b"empty")]),
+    ])
+}
+
+/// Snapshots core must refuse, each in its own way.
+fn malformed() -> Vec<Vec<u8>> {
+    let ok_sample = sample(SAMPLE_VALUE, 1.0, f64::NAN, &[]);
+    let mut short_sample = Reply::new();
+    short_sample.put(tag::M_SAMPLE, &[0; 4]).unwrap();
+    let mut short_family = Reply::new();
+    short_family.put(tag::M_FAMILY, &[0; 4]).unwrap();
+    let whole = typical();
+    vec![
+        // a record at the top that is not a family
+        join(&[name(b"stray")]),
+        join(&[
+            family(FAMILY_GAUGE, &[&name(b"g"), &ok_sample]),
+            name(b"stray"),
+        ]),
+        // truncated, and a framing fault inside a family
+        whole[..whole.len() - 8].to_vec(),
+        whole[..20].to_vec(),
+        vec![1, 2, 3],
+        // a family with no name, two names, two helps, an unknown record
+        join(&[family(FAMILY_GAUGE, &[&ok_sample])]),
+        join(&[family(FAMILY_GAUGE, &[&name(b"a"), &name(b"b")])]),
+        join(&[family(
+            FAMILY_GAUGE,
+            &[&name(b"a"), &help(b"x"), &help(b"y")],
+        )]),
+        join(&[family(FAMILY_GAUGE, &[&name(b"a"), &text(tag::BODY, b"z")])]),
+        // a sample of a role this sink does not know, one with a non-label record, one too short, a family too short
+        join(&[family(
+            FAMILY_GAUGE,
+            &[&name(b"a"), &sample(99, 1.0, 0.0, &[])],
+        )]),
+        join(&[family(
+            FAMILY_GAUGE,
+            &[
+                &name(b"a"),
+                &sample(SAMPLE_VALUE, 1.0, 0.0, &[(tag::BODY, "k", &b"v"[..])]),
+            ],
+        )]),
+        join(&[family(FAMILY_GAUGE, &[&name(b"a"), &short_sample])]),
+        join(&[short_family]),
+        // a bad label inside an otherwise good second family
+        join(&[
+            family(FAMILY_GAUGE, &[&name(b"ok"), &ok_sample]),
+            family(FAMILY_GAUGE, &[&name(b"a"), &sample(99, 1.0, 0.0, &[])]),
+        ]),
+    ]
+}
+
+#[test]
+fn the_wire_is_the_recorded_golden() {
+    let plugin = &busbar_export_prometheus_plugin::PLUGIN;
+    let mut snapshots: Vec<Vec<u8>> = vec![Vec::new(), typical(), not_utf8(), collide()];
+    snapshots.extend(malformed());
+    let mut renders = Vec::new();
+    for scope in [SCOPE_METRICS, SCOPE_HOOKS, 2, 9] {
+        for snapshot in &snapshots {
+            renders.push((scope, snapshot.as_slice()));
+        }
+    }
+    let one = [(SCOPE_METRICS, snapshots[1].as_slice())];
+    let mut wire = String::new();
+    // The settings: the main one renders everything; the rest only prove open, check and one render.
+    wire += &golden::export(
+        plugin,
+        br#"{"buffer_seconds":60}"#,
+        &[],
+        &renders,
+        &[],
+        |_| Vec::new(),
+    );
+    for settings in [
+        &br#"{"buffer_seconds":1,"key_gauge_limit":0}"#[..],
+        br#"{"buffer_seconds":18446744073709551615,"key_gauge_limit":5}"#,
+        br#"{"buffer_seconds":0}"#,
+        br#"{"key_gauge_limit":5}"#,
+        br#"{"buffer_seconds":-1}"#,
+        br#"{"buffer_seconds":1.5}"#,
+        br#"{"buffer_seconds":"60"}"#,
+        br#"{"buffer_seconds":60,"extra":true}"#,
+        br#"{"buffer_seconds":60,}"#,
+        br#"{"buffer_seconds":60}x"#,
+        br#"{}"#,
+        b"",
+        b"[1]",
+        b"null",
+    ] {
+        wire += &golden::export(plugin, settings, &[], &one, &[], |_| Vec::new());
+    }
+    // Deliver and confirm are not this sink's: refused the same way.
+    wire += &golden::export(
+        plugin,
+        br#"{"buffer_seconds":60}"#,
+        &[golden::Deliver {
+            stream: 0,
+            delivery: 1,
+            attempt: 1,
+            lines: &[&b"x"[..]],
+        }],
+        &[],
+        &[3],
+        |_| Vec::new(),
+    );
+    assert!(
+        wire == std::hint::black_box(include_str!("wire_golden.txt")),
+        "the wire moved; this image answers:\n<<<GOLDEN\n{wire}GOLDEN>>>"
+    );
+}

@@ -23,10 +23,11 @@ dropped-in = []
 [dependencies]
 # THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-export-prometheus = { path = "../export-prometheus" }
-busbar-plugin-abi = { workspace = true }
+busbar-plugin-sdk = { workspace = true }
+
+[dev-dependencies]
+# The wire golden recorder (tests/golden) needs the logic crate's `golden` feature: the SDK's host side.
+busbar-export-prometheus = { path = "../export-prometheus", features = ["golden"] }
 
 [lints]
 workspace = true
-
-[package.metadata.busbar.test-artifacts]
-cdylib = ["BUSBAR_PLUGIN_CDYLIB"]

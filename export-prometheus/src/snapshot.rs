@@ -1,23 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE SNAPSHOT CORE LENDS (IF §8.5): records, decoded in place and rendered as the Prometheus text
+//! THE SNAPSHOT CORE LENDS (IF §8.5): families, read in place and rendered as the Prometheus text
 //! exposition.
 //!
-//! Each M_FAMILY holds a `FamilyRec` and nested records: one M_NAME, at most one M_HELP, and zero or
-//! more M_SAMPLE records. Each M_SAMPLE holds a `SampleRec` followed by nested M_LABEL pairs.
-//! The exposition spells the sample name from the family's name and the sample's role
-//! (`_bucket`, `_sum`, `_count`), spells the bucket bound as `le` and the quantile as `quantile`, and
-//! writes every number as a scrape reads it.
+//! Each family holds one name, at most one help, and zero or more samples. Each sample holds its role,
+//! value and bound, followed by its labels. The exposition spells the sample name from the family's
+//! name and the sample's role (`_bucket`, `_sum`, `_count`), spells the bucket bound as `le` and the
+//! quantile as `quantile`, and writes every number as a scrape reads it.
 
-use busbar_plugin_abi::export::{
-    tag, FamilyRec, SampleRec, SAMPLE_BUCKET, SAMPLE_COUNT, SAMPLE_QUANTILE, SAMPLE_SUM,
-    SAMPLE_VALUE, SCOPE_HOOKS, SCOPE_METRICS,
-};
-use busbar_plugin_abi::fail::refused::R_INVALID;
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::records::{Rec, Records};
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::typed::export::{FamilyPart, Role, Sample, Scope, Snapshot as Lent};
+use busbar_plugin_sdk::typed::{refused::R_INVALID, Fail, SecureVec};
 
 use crate::exposition::Snapshot;
 
@@ -33,90 +26,84 @@ fn invalid(why: &'static str) -> Fail {
     Fail::refused_because(R_INVALID, why)
 }
 
-/// How many families, samples and labels `bytes` holds, a bucket or quantile sample counting its
+/// How many families, samples and labels `snapshot` holds, a bucket or quantile sample counting its
 /// bound as one more label, so the view's arenas are sized exactly.
-fn counts(bytes: &[u8]) -> Result<(usize, usize, usize), Fail> {
+fn counts(snapshot: Lent<'_>) -> Result<(usize, usize, usize), Fail> {
     let (mut families, mut samples, mut labels) = (0usize, 0usize, 0usize);
-    for rec in Records::new(bytes) {
-        let rec = rec?;
-        if rec.tag != tag::M_FAMILY {
+    for family in snapshot.families() {
+        let Some(family) = family? else {
             return Err(invalid(STRAY_RECORD));
-        }
+        };
         families += 1;
-        let (_, tail): (FamilyRec, &[u8]) = rec.pod_tail()?;
-        for inner in Records::new(tail) {
-            let inner = inner?;
-            if inner.tag == tag::M_SAMPLE {
+        for part in family.parts() {
+            if let FamilyPart::Sample(sample) = part? {
                 samples += 1;
-                let (sample, tail): (SampleRec, &[u8]) = inner.pod_tail()?;
-                let bound = matches!(sample.role, SAMPLE_BUCKET | SAMPLE_QUANTILE);
-                labels += Records::new(tail).count() + usize::from(bound);
+                let bound = matches!(sample.role(), Role::Bucket | Role::Quantile);
+                labels += sample.labels().count() + usize::from(bound);
             }
         }
     }
     Ok((families, samples, labels))
 }
 
-/// The sample `rec` holds, added to `view`.
-fn sample<'a>(view: &mut Snapshot<'a>, rec: &Rec<'a>) -> Result<(), Fail> {
-    let (sample, tail): (SampleRec, &'a [u8]) = rec.pod_tail()?;
-    let (suffix, bound) = match sample.role {
-        SAMPLE_VALUE => ("", None),
-        SAMPLE_QUANTILE => ("", Some("quantile")),
-        SAMPLE_BUCKET => ("_bucket", Some("le")),
-        SAMPLE_SUM => ("_sum", None),
-        SAMPLE_COUNT => ("_count", None),
-        _ => return Err(invalid(BAD_ROLE)),
+/// The sample added to `view`.
+fn sample<'a>(view: &mut Snapshot<'a>, sample: Sample<'a>) -> Result<(), Fail> {
+    let (suffix, bound) = match sample.role() {
+        Role::Value => ("", None),
+        Role::Quantile => ("", Some("quantile")),
+        Role::Bucket => ("_bucket", Some("le")),
+        Role::Sum => ("_sum", None),
+        Role::Count => ("_count", None),
+        Role::Unknown => return Err(invalid(BAD_ROLE)),
     };
-    for label in Records::new(tail) {
-        let label = label?;
-        if label.tag != tag::M_LABEL {
+    for label in sample.labels() {
+        let Some((key, value)) = label? else {
             return Err(invalid(UNKNOWN_IN_SAMPLE));
-        }
-        let (key, value) = label.pair()?;
+        };
         view.label(key, value);
     }
     if let Some(key) = bound {
-        view.bound(key, sample.bound);
+        view.bound(key, sample.bound());
     }
-    view.sample(suffix, sample.value);
+    view.sample(suffix, sample.value());
     Ok(())
 }
 
-/// The exposition of the snapshot `bytes` for `scope`, in a buffer of exactly its size.
+/// The exposition of the `snapshot` for `scope`, in a buffer of exactly its size.
 ///
 /// # Errors
 /// A scope this sink did not declare answers an empty body, never a panic. REFUSED `R_INVALID` for bytes that are
 /// not the snapshot records; FAILED `F_LIMIT` for an exposition larger than one answer.
-pub(crate) fn render(scope: u32, bytes: &[u8]) -> Result<SecureVec, Fail> {
+pub(crate) fn render(scope: Scope, snapshot: Lent<'_>) -> Result<SecureVec, Fail> {
     let whole = match scope {
-        SCOPE_METRICS => true,
-        SCOPE_HOOKS => false,
+        Scope::METRICS => true,
+        Scope::HOOKS => false,
         _ => return Ok(SecureVec::new()),
     };
-    let (families, samples, labels) = counts(bytes)?;
+    let (families, samples, labels) = counts(snapshot)?;
     let mut view = Snapshot::with_capacity(whole, families, samples, labels);
-    for family in Records::new(bytes) {
-        let (head, tail): (FamilyRec, &[u8]) = family?.pod_tail()?;
+    for family in snapshot.families() {
+        let Some(family) = family? else {
+            return Err(invalid(STRAY_RECORD));
+        };
         let (mut name, mut help) = (None, None);
-        for inner in Records::new(tail) {
-            let inner = inner?;
-            match inner.tag {
-                tag::M_NAME => {
-                    if name.replace(inner.body).is_some() {
+        for part in family.parts() {
+            match part? {
+                FamilyPart::Name(body) => {
+                    if name.replace(body).is_some() {
                         return Err(invalid(DUPLICATE_NAME));
                     }
                 }
-                tag::M_HELP => {
-                    if help.replace(inner.body).is_some() {
+                FamilyPart::Help(body) => {
+                    if help.replace(body).is_some() {
                         return Err(invalid(DUPLICATE_HELP));
                     }
                 }
-                tag::M_SAMPLE => sample(&mut view, &inner)?,
-                _ => return Err(invalid(UNKNOWN_IN_FAMILY)),
+                FamilyPart::Sample(found) => sample(&mut view, found)?,
+                FamilyPart::Other => return Err(invalid(UNKNOWN_IN_FAMILY)),
             }
         }
-        view.family(head.kind, name.ok_or_else(|| invalid(NO_NAME))?, help);
+        view.family(family.kind(), name.ok_or_else(|| invalid(NO_NAME))?, help);
     }
     view.render(crate::MAX_OUT)
 }
