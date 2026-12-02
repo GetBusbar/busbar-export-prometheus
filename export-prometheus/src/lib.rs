@@ -7,8 +7,8 @@
 //! `render` once per scrape of a scope this sink declared (`/metrics` and `/metrics/hooks`), and serves
 //! the answer on its own listener behind its own auth. The sink keeps the provided `deliver` (it
 //! declares no push stream) and holds no state.
-
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 // busbar:request-path
 #[cfg_attr(
