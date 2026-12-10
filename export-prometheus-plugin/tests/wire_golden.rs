@@ -230,7 +230,7 @@ fn malformed() -> Vec<Vec<u8>> {
         )]),
         join(&[family(FAMILY_GAUGE, &[&name(b"a"), &short_sample])]),
         join(&[short_family]),
-        // a bad label inside an otherwise good second family
+        // an unknown sample role (99) inside an otherwise good second family
         join(&[
             family(FAMILY_GAUGE, &[&name(b"ok"), &ok_sample]),
             family(FAMILY_GAUGE, &[&name(b"a"), &sample(99, 1.0, 0.0, &[])]),

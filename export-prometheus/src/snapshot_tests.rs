@@ -9,7 +9,7 @@ use busbar_plugin_sdk::export::{tag, FamilyRec, SampleRec, FAMILY_GAUGE, SAMPLE_
 use busbar_plugin_sdk::records::{Reply, Writer};
 use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::export::{Scope, Snapshot};
-use busbar_plugin_sdk::typed::{refused::R_INVALID, Fail};
+use busbar_plugin_sdk::typed::{failed::F_LIMIT, refused::R_INVALID, Fail};
 
 /// The sink's render over the records `bytes`, read through the SDK's snapshot view.
 fn render(scope: Scope, bytes: &[u8]) -> Result<SecureVec, Fail> {
@@ -218,4 +218,86 @@ fn each_scope_answers_its_content_type_within_the_documented_limit() {
         "text/plain; version=0.0.4; charset=utf-8"
     );
     assert_eq!(crate::MAX_OUT, 16 * 1024 * 1024, "the README's 16 MiB");
+}
+
+#[test]
+fn render_enforces_max_out_with_f_limit() {
+    let name = "m".repeat(2_000);
+    let samples: Vec<_> = (0..9_000).map(|_| value(1.0, &[])).collect();
+    let snap = records(&[family(FAMILY_GAUGE, &name, None, samples)]);
+    for scope in [Scope::METRICS, Scope::HOOKS] {
+        let Err(err) = render(scope, snap.as_bytes()) else {
+            panic!("rendering >16 MiB must fail for scope {scope:?}");
+        };
+        assert_eq!(err.code(), F_LIMIT, "scope {scope:?}");
+    }
+}
+
+#[cfg(feature = "golden")]
+#[test]
+fn render_returns_empty_body_on_undeclared_scopes() {
+    use busbar_plugin_sdk::export::{self as kind, tag as etag, SCOPE_METRICS};
+    use busbar_plugin_sdk::ffi::host::{OpenAnswer, OutLease};
+    use busbar_plugin_sdk::ffi::image::Admitted;
+    use busbar_plugin_sdk::host::Host;
+    use busbar_plugin_sdk::host_side::host_vt::{host, CryptoOut, HostCrypto, Req, StreamDigest};
+    use busbar_plugin_sdk::records::Records;
+    use busbar_plugin_sdk::types::{Bytes, Status};
+
+    struct NoCrypto;
+    impl HostCrypto for NoCrypto {
+        fn crypto(_: &Req<'_>) -> CryptoOut {
+            CryptoOut::written(0, |_| Err(1))
+        }
+        fn random(_: &mut [u8]) -> Result<(), u32> {
+            Err(1)
+        }
+        fn hmac_sha256_parts(_: &[u8], _: &[&[u8]]) -> Result<[u8; 32], u32> {
+            Err(1)
+        }
+        fn digest_stream(_: u32) -> Result<Box<dyn StreamDigest>, u32> {
+            Err(1)
+        }
+    }
+    static HOST: Host = host::<NoCrypto>();
+
+    let image = Admitted::linked(&crate::PLUGIN).expect("linked image");
+    let mut open_lease = OutLease::new(vec![0; 4096], crate::MAX_OUT).expect("out lease");
+    let OpenAnswer::Done(status, Some(inst)) = image.open::<kind::Marker>(
+        &HOST,
+        br#"{"buffer_seconds":60}"#.to_vec(),
+        0,
+        &mut open_lease,
+    ) else {
+        panic!("open failed");
+    };
+    assert_eq!(status, Status::OK);
+
+    let snap = records(&[family(FAMILY_GAUGE, "g", None, vec![value(1.0, &[])])]);
+    let call_render = |scope: u32| {
+        let mut lease = OutLease::new(vec![0; 4096], crate::MAX_OUT).expect("out lease");
+        let status = kind::pack::render(0, scope, Bytes::new(snap.as_bytes()), |c| {
+            inst.call(kind::slot::render, c, &mut lease)
+        });
+        assert_eq!(status, Status::OK, "scope {scope}");
+        let answer = lease.with_answer(<[u8]>::to_vec);
+        let mut recs = Records::new(&answer);
+        let ct = recs
+            .next()
+            .expect("content type")
+            .expect("valid content type");
+        assert_eq!(ct.tag, etag::CONTENT_TYPE);
+        let body = recs.next().expect("body").expect("valid body");
+        assert_eq!(body.tag, etag::BODY);
+        assert!(recs.next().is_none(), "unexpected trailing record");
+        body.body.to_vec()
+    };
+
+    assert_eq!(call_render(SCOPE_METRICS), b"# TYPE g gauge\ng 1\n\n");
+    for scope in [0, 3, 9, u32::MAX] {
+        assert!(
+            call_render(scope).is_empty(),
+            "undeclared scope {scope} must answer empty body"
+        );
+    }
 }

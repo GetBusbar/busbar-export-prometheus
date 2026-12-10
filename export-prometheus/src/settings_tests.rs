@@ -47,8 +47,44 @@ fn a_missing_retention_window_is_refused_and_named() {
 
 #[test]
 fn bytes_that_are_not_json_are_refused() {
+    for bag in [
+        b"buffer_seconds: 60".as_slice(),
+        br#"{"buffer_seconds":60,}"#,
+        br#"{"buffer_seconds":60}trailing"#,
+        b"",
+    ] {
+        let err = check(bag).expect_err("not JSON");
+        assert_eq!(err.code(), R_CONFIG);
+        assert!(err.text().starts_with("settings: "), "{}", err.text());
+        assert!(!err.text().contains(" at line "), "{}", err.text());
+        assert!(!err.text().contains(" column "), "{}", err.text());
+        assert!(!err.text().contains('\n'), "{}", err.text());
+        assert!(!err.text().contains('\t'), "{}", err.text());
+    }
     let err = check(b"buffer_seconds: 60").expect_err("not JSON");
-    assert_eq!(err.code(), R_CONFIG);
+    assert!(!err.text().contains("buffer_seconds"), "{}", err.text());
+}
+
+#[test]
+fn duplicate_json_keys_are_refused() {
+    for (bag, key) in [
+        (
+            br#"{"buffer_seconds":60,"buffer_seconds":30}"#.as_slice(),
+            "buffer_seconds",
+        ),
+        (
+            br#"{"buffer_seconds":60,"key_gauge_limit":10,"key_gauge_limit":20}"#.as_slice(),
+            "key_gauge_limit",
+        ),
+    ] {
+        let err = check(bag).expect_err("duplicate key");
+        assert_eq!(err.code(), R_CONFIG);
+        assert!(err.text().starts_with("settings: "), "{}", err.text());
+        assert!(err.text().contains("duplicate field"), "{}", err.text());
+        assert!(err.text().contains(key), "{}", err.text());
+        assert!(!err.text().contains(" at line "), "{}", err.text());
+        assert!(!err.text().contains('\n'), "{}", err.text());
+    }
 }
 
 /// The refusals read as the configuration's own settings errors always have — one line each,

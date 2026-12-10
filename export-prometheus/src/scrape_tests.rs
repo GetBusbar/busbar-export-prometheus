@@ -1057,3 +1057,34 @@ fn hook_labels_are_written_once_as_handed() {
         "each label is written once, in the order the host handed it"
     );
 }
+
+#[test]
+fn histogram_bound_cache_eviction_and_hash_collisions_preserve_exact_output() {
+    // 25 distinct bounds (> BOUNDS = 16) across two series: 1..=24 + +Inf guarantees multiple
+    // `bound_slot` Fibonacci hash collisions (including 3-way collisions such as 1, 18, 20 and
+    // 9, 10, +Inf) and forces eviction/repopulation across series.
+    let mut numbers: Vec<(f64, String)> = (1..=24).map(|i| (i as f64, i.to_string())).collect();
+    numbers.push((f64::INFINITY, "+Inf".to_string()));
+    numbers.push((0.0, "0".to_string()));
+
+    let series_samples = |pool: &'static str, count: f64| {
+        let labels: &[(&str, &str)] = &[("pool", pool)];
+        let mut samples: Vec<Sample<'static>> = (1..=24)
+            .map(|i| part(SAMPLE_BUCKET, i as f64, i as f64, labels))
+            .collect();
+        samples.push(part(SAMPLE_BUCKET, count, f64::INFINITY, labels));
+        samples.push(part(SAMPLE_SUM, 12.0, f64::NAN, labels));
+        samples.push(part(SAMPLE_COUNT, count, f64::NAN, labels));
+        samples
+    };
+
+    let mut samples = series_samples("b", 24.0);
+    samples.extend(series_samples("a", 16.0));
+    let families = [family(
+        FAMILY_HISTOGRAM,
+        "many_bounds_seconds",
+        Some("histogram with >16 distinct bounds"),
+        samples,
+    )];
+    same(&families, &numbers);
+}
