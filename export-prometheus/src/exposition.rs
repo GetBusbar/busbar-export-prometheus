@@ -282,16 +282,9 @@ impl<'a> Snapshot<'a> {
     /// Lay out families by wire rank, breaking ties by the order handed.
     fn rank_families(&mut self) {
         let mut ranked = std::mem::take(&mut self.ranked);
-        {
-            let view = &*self;
-            let mut families = BinaryHeap::with_capacity(view.families.len());
-            for f in 0..view.families.len() {
-                families.push(Reverse((view.rank(f), f)));
-            }
-            while let Some(Reverse((_, f))) = families.pop() {
-                ranked.push(f);
-            }
-        }
+        ranked.clear();
+        ranked.extend(0..self.families.len());
+        ranked.sort_unstable_by(|&a, &b| self.rank(a).cmp(&self.rank(b)).then_with(|| a.cmp(&b)));
         self.ranked = ranked;
     }
 
@@ -481,5 +474,23 @@ mod tests {
             view.bound("le", bound);
         }
         assert_eq!(view.held.len(), held);
+    }
+
+    #[test]
+    fn rank_families_preserves_encounter_order_on_ties() {
+        let mut view = Snapshot::with_capacity(true, 3, 3, 0);
+        view.sample("", 1.0);
+        view.family(FamilyKind::Gauge, b"zeta", Some(b"z-help"));
+        view.sample("", 2.0);
+        view.family(FamilyKind::Counter, b"alpha-a", Some(b"first-help"));
+        view.sample("", 3.0);
+        view.family(FamilyKind::Counter, b"alpha.a", Some(b"second-help"));
+        let body = view.render(4096).expect("renders");
+        let text = std::str::from_utf8(body.as_slice()).expect("utf8");
+        assert_eq!(
+            text,
+            "# HELP alpha_a first-help\n# TYPE alpha_a counter\nalpha_a 2\nalpha_a 3\n\n\
+             # HELP zeta z-help\n# TYPE zeta gauge\nzeta 1\n\n"
+        );
     }
 }
