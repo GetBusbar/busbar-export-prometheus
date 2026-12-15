@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+set -euo pipefail
+: "${BUSBAR_CONFORMANCE_ACTIVE_TOOLS:?The pinned instruments must be staged by the gate}"
+: "${CONFORMANCE_SUITE:?}"
+tools="$BUSBAR_CONFORMANCE_ACTIVE_TOOLS/$CONFORMANCE_SUITE"
+revision=$(cat "$tools/revision")
+. "$(dirname "$0")/scrape.sh"
+
+case "$CONFORMANCE_SUITE" in
+  promtool)
+    name='Prometheus promtool check metrics'
+    version=$revision
+    commit=8be3a9560fbdd18a94dedec4b747c35178177202
+    curl --silent --show-error --fail --max-time 10 --header "@$work/auth-header" \
+      --header 'Accept: text/plain;version=0.0.4' "$endpoint/metrics" > "$CONFORMANCE_OUT/metrics.prom"
+    grep -Eq '^[^#[:space:]]' "$CONFORMANCE_OUT/metrics.prom"
+    passed=0; failed=1; skipped=0; control=fail; negative=not-red
+    if "$tools/promtool" check metrics < "$CONFORMANCE_OUT/metrics.prom" > "$CONFORMANCE_OUT/promtool.log" 2>&1; then
+      passed=1; failed=0
+    fi
+    if printf '# HELP example An example gauge.\n# TYPE example gauge\nexample 1\n' | "$tools/promtool" check metrics > "$CONFORMANCE_OUT/reference.log" 2>&1; then
+      control=pass
+    fi
+    if ! printf 'broken{\n' | "$tools/promtool" check metrics > "$CONFORMANCE_OUT/broken.log" 2>&1; then
+      negative=graded-red
+    fi
+    ;;
+  openmetrics)
+    name='Prometheus OpenMetrics 1.0 exporter protocol and parser'
+    version=1.0.0
+    commit=$revision
+    for leg in subject reference broken; do
+      rc=0
+      BUSBAR_PROMETHEUS_LEG="$leg" "$tools/test2json" "$tools/openmetrics.test" \
+        -test.v=test2json -test.timeout=90s -test.run '^TestExposition$' \
+        > "$CONFORMANCE_OUT/$leg.jsonl" 2>&1 || rc=$?
+      case "$leg:$rc" in
+        subject:*) subject_rc=$rc ;;
+        reference:0) control=pass ;;
+        reference:*) control=fail ;;
+        broken:*)
+          negative=not-red
+          if jq -se 'any(.[]; .Action == "fail" and
+            .Test == "TestExposition/broken/syntax/om1/abnf_grammar_and_semantics")' \
+            "$CONFORMANCE_OUT/broken.jsonl" > /dev/null; then
+            negative=graded-red
+          fi
+          ;;
+      esac
+    done
+    # Count the upstream assertion subtests in Go's event stream.
+    read -r passed failed skipped < <(jq -rs '
+      map(select((.Action == "pass" or .Action == "fail" or .Action == "skip")
+        and (.Test // "" | test("^TestExposition/exporter/[^/]+/om1/[^_/][^/]*$"))))
+      | [(map(select(.Action=="pass"))|length),
+         (map(select(.Action=="fail"))|length),
+         (map(select(.Action=="skip"))|length)] | @tsv
+      ' "$CONFORMANCE_OUT/subject.jsonl")
+    ;;
+  *) exit 1 ;;
+esac
+status=fail
+if [ "$passed" -gt 0 ] && [ "$failed" -eq 0 ] && [ "${subject_rc:-0}" -eq 0 ]; then status=pass; fi
+jq -n --arg name "$name" --arg version "$version" --arg commit "$commit" \
+  --argjson passed "$passed" --argjson failed "$failed" --argjson skipped "$skipped" \
+  --arg control "$control" --arg negative "$negative" '
+  {schema:"busbar.conformance.report/1",kind:"conformance",origin:"third-party",
+   suite:{name:$name,version:$version,commit:$commit},
+   passed:$passed,failed:$failed,skipped:$skipped,total:($passed+$failed+$skipped),
+   controls:{control:$control,negative_control:$negative}}' > "$CONFORMANCE_OUT/report.json"
+jq -n --arg suite "$CONFORMANCE_SUITE" --arg status "$status" --arg version "$version" \
+  --arg standard "$name" --arg plan "$BUSBAR_CONFORMANCE_SUBJECT_TEXT" '
+  {suite:$suite,status:$status,armed:true,standard:$standard,plan:$plan,spec_version:$version}' \
+  > "$CONFORMANCE_OUT/verdict.json"
+test "$status" = pass && test "$control" = pass && test "$negative" = graded-red
