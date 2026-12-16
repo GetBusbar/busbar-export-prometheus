@@ -119,6 +119,36 @@ impl PartialEq for SeriesRun<'_, '_> {
 
 impl Eq for SeriesRun<'_, '_> {}
 
+/// A family at its place in the exposition's order.
+struct Ranked<'s, 'a> {
+    view: &'s Snapshot<'a>,
+    family: usize,
+}
+
+impl Ord for Ranked<'_, '_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.view
+            .rank(self.family)
+            .cmp(&other.view.rank(other.family))
+            // Equal ranks keep the order handed.
+            .then_with(|| self.family.cmp(&other.family))
+    }
+}
+
+impl PartialOrd for Ranked<'_, '_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Ranked<'_, '_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Ranked<'_, '_> {}
+
 /// Where the rendering goes: its size counted, then its bytes written.
 trait Sink {
     fn put(&mut self, bytes: &[u8]);
@@ -279,12 +309,21 @@ impl<'a> Snapshot<'a> {
         }
     }
 
-    /// Lay out families by wire rank, breaking ties by the order handed.
+    /// Lay out families by wire rank, breaking ties by the order handed. A min-heap keyed by (rank,
+    /// index) yields them in order, as `place` does for series: no sort on the request path.
     fn rank_families(&mut self) {
         let mut ranked = std::mem::take(&mut self.ranked);
         ranked.clear();
-        ranked.extend(0..self.families.len());
-        ranked.sort_unstable_by(|&a, &b| self.rank(a).cmp(&self.rank(b)).then_with(|| a.cmp(&b)));
+        {
+            let view = &*self;
+            let mut heap = BinaryHeap::with_capacity(view.families.len());
+            for family in 0..view.families.len() {
+                heap.push(Reverse(Ranked { view, family }));
+            }
+            while let Some(Reverse(next)) = heap.pop() {
+                ranked.push(next.family);
+            }
+        }
         self.ranked = ranked;
     }
 
