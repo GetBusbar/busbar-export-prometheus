@@ -37,7 +37,7 @@ jq -n --arg data "127.0.0.1:$data_port" --arg admin "127.0.0.1:$port" \
   --arg plugins "$work/plugins" --arg key "$work/signing.key" \
   --arg digest "${digest%% *}" --argjson fetch "$fetch" '
   {config_version:1, listen:$data, admin_listen:$admin,
-   store:{module:"memory"}, providers:{},
+   secrets:{file:{module:"file"}}, store:{module:"memory"}, providers:{},
    listen_insecure_transport:{accept:["plaintext"],reason:"Loopback conformance fixture"},
    admin_listen_insecure_transport:{accept:["plaintext"],reason:"Loopback conformance fixture"},
    plugins:{enabled:true,dir:$plugins,fetch:$fetch},
