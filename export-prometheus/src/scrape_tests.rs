@@ -474,6 +474,20 @@ fn edge_cases_render_as_the_reference_renders_them() {
     );
 }
 
+/// More families tie on rank than a small-slice sort orders by insertion: in the host exposition
+/// the block's help is the first family's, in the hook exposition each family's block follows the
+/// last, both in the order handed.
+#[test]
+fn many_families_tying_on_rank_keep_the_order_handed() {
+    let helps: Vec<String> = (0..24).map(|i| format!("help {i}")).collect();
+    let families: Vec<Family<'_>> = helps
+        .iter()
+        .map(String::as_str)
+        .map(|help| family(FAMILY_COUNTER, "t", Some(help), vec![value(1.0, &[])]))
+        .collect();
+    same(&families, &numbers());
+}
+
 /// A small deterministic generator (no new dependency).
 struct Lcg(u64);
 
