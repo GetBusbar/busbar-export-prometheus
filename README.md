@@ -1,73 +1,172 @@
-<!-- fleet:header:begin (rendered by `busbar-release plugin heal` from example-private/busbar-release template/ and busbar's plugins.yaml; edit it there) -->
 # busbar-export-prometheus
 
-First-party signed kind:export plugin cdylib: the prometheus export sink (module: prometheus), packaged as a droppable busbar plugin. Drop the signed tarball into plugins/ and name it from an export.<name>.module: prometheus block.
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Busbar](https://img.shields.io/badge/busbar-1.6.0-0A66C2)](https://getbusbar.com)
+[![Plugin kind](https://img.shields.io/badge/kind-export-2ea043)](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md)
 
-| kind | alias | crate | busbar | license |
-|---|---|---|---|---|
-| `export` | `prometheus` | `busbar-export-prometheus-plugin` | 1.6.0 (pinned in `.busbar-ref`) | Apache-2.0 |
+A `kind: export` pull sink that renders Busbar's metric snapshot as the Prometheus text exposition
+on `GET /metrics` and `GET /metrics/hooks`. Its canonical name is `busbar-export-prometheus` and its
+config alias is `prometheus`. It is **not linked into the default Busbar 1.6.0 binary**. Install it
+as a signed plugin tarball.
 
-<!-- fleet:header:end -->
+| kind | alias | plugin crate | logic crate | busbar | license |
+|---|---|---|---|---|---|
+| `export` | `prometheus` | `busbar-export-prometheus-plugin` (cdylib) | `busbar-export-prometheus` (rlib) | 1.6.0 | Apache-2.0 |
 
-## What it is for
+## How it works
 
-`busbar-export-prometheus` serves the host recorder's metrics and hook metrics on the data
-listener. It is a pull sink: core hands it the metric snapshot for each scrape and serves the
-answer; the sink opens no socket and keeps no state.
-The same implementation works linked into busbar or loaded as a signed plugin.
-
-## Config
-
-Configured under the `prometheus` module name, as an `export.<name>.module: prometheus` block.
-
-Settings:
-
-- `buffer_seconds` (required): the retention window of the rolling quantile summary, in seconds. It must be positive; `0` is refused, because it retains no observations and every scrape would report empty quantiles while still paying the recording cost. To turn metrics off, remove the instance.
-- `key_gauge_limit` (optional): the host's bound on per-key scrape-time gauges (2000 when omitted). The sink validates its type; the host applies the value.
-
-The sink declares itself the consumer of the host recorder (its describe's `D_RECORDER`), and its settings schema marks both settings with `x-busbar-recorder`, so the host takes the recorder's retention from `buffer_seconds` and its per-key bound from `key_gauge_limit`; the host reads no other setting. The host keeps at least its own `telemetry.retention_seconds`, so `buffer_seconds` can raise the retention, never lower it. Only a first-party image (linked, or dropped in under the release signature) is granted the host recorder; any other build of this sink is an ordinary metrics subscriber and does not serve `/metrics`.
-
-Any other setting is refused.
-
-At most one `module: prometheus` instance may be configured; a second is refused, since the sink serves the one well-known `/metrics` route.
-
-Routes, both served on the data listener behind the data key:
-
-- `GET /metrics`: the host's metric families as the Prometheus text exposition (`text/plain; version=0.0.4`). Before the host's recorder is installed it answers `503` with `Retry-After: 1`.
-- `GET /metrics/hooks`: the host's hook metric families (`text/plain; version=0.0.4; charset=utf-8`). The boot hook snapshot is available before the whole recorder and answers `200`, including an empty body when no hook reports metrics.
-
-The sink declares both scopes and their paths in its describe (`D_SCOPE`). Core mounts them, owns
-the listener and applies the operator's data authentication to both routes; the sink adds no
-listener setting.
-
-Labels, values and HELP text retain the host's existing escaping; a family without help gets no
-`# HELP` line. The whole-recorder exposition is sorted into a stable family and series order; the
-hook exposition keeps each family's sample order and sorts families by name. The plugin does not
+This is a pull sink. Core admits each scrape on its admin listener with its own authentication.
+It answers JSON requests (`Accept: application/json`) itself. For a text scrape of a scope the sink
+declared, core builds the metric snapshot, passes it to the sink's `render` and serves the result. The sink opens no socket, keeps no state, declares no push stream and does not
 collect or persist metrics itself.
 
-The export ABI limits one response body to 16 MiB. The sink rejects a larger rendered snapshot
-before allocating the response body. It reads the texts core lends in place. Its scratch space
-depends on the input and includes indexes and a wiped buffer for formatted numbers and normalized
-or escaped text.
+The same logic crate can be linked into a custom Busbar build, which registers its `PLUGIN` header.
+It can also be loaded as the dropped-in `cdylib`, which exports that header as `busbar_plugin`.
 
-## Differences from 1.5.5
+## Installation & enabling (Busbar 1.6.0)
 
-- The sink rejects expositions larger than 16 MiB with the error
-  `the rendered snapshot exceeds the export answer limit` on `GET /metrics` and
-  `GET /metrics/hooks`. 1.5.5 (`crates/busbar/src/export/prometheus.rs:43`) rendered the
-  in-process recorder straight into the response with no size bound.
+Place the signed `busbar-export-prometheus` `.tar.gz` in your plugins directory and enable plugin
+loading:
+
+```yaml
+plugins:
+  enabled: true
+  dir: plugins
+```
+
+Busbar verifies first-party tarballs automatically. The P-256 plugin root keys embedded in the
+binary verify the keys document, which authorizes the plugin release signer. That signer signs the
+release manifest that lists each first-party plugin artefact. A first-party tarball without a
+release seal is refused. To confirm the plugin is found and the configuration is accepted, run:
+
+```bash
+busbar --list-plugins
+busbar --validate
+```
+
+See [plugins](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md).
+
+## Configuration
+
+Add a named instance under the top-level `export:` map:
+
+```yaml
+export:
+  metrics:
+    module: prometheus
+    settings:
+      buffer_seconds: 60
+      key_gauge_limit: 2000   # optional; 2000 when omitted
+```
+
+| Setting | Type | Required | Default | Constraint |
+|---|---|---|---|---|
+| `buffer_seconds` | unsigned integer (u64) | **yes** | — | `>= 1`. The retention window, in seconds, that this instance requests for the rolling quantile summary. While `telemetry.enabled` is true, core retains the greater of this value and `telemetry.retention_seconds`. |
+| `key_gauge_limit` | unsigned integer (u64) | no | `2000` | `0`–`2^64-1`. The maximum number of virtual keys the host projects into per-key gauges on each scrape. Each selected key can produce several series. |
+
+- **`buffer_seconds: 0` is refused** (`R_CONFIG`). A zero window retains no observations, so every
+  scrape would report empty quantiles while still paying the recording cost. Removing the instance
+  does not turn metrics off: core keeps serving `/metrics` and `/metrics/hooks` with its own
+  encoder. Setting `telemetry.enabled: false` makes core refuse `/metrics` with
+  `503 telemetry_disabled`, but `/metrics/hooks` is still served as usual.
+- **Any other setting is refused** (`R_CONFIG`, naming the setting). The settings schema sets
+  `additionalProperties: false` and the parser uses `deny_unknown_fields`. A wrongly typed value is
+  also refused (for example, `"60"` as a string).
+- The sink only validates these two settings. The recorder they configure belongs to the host. The
+  published settings schema marks `buffer_seconds` with `x-busbar-recorder: retention_seconds` and
+  `key_gauge_limit` with `x-busbar-recorder: key_gauge_limit`, and the host reads both values from
+  the instance's settings. The sink's describe declares it as the consumer of the host recorder
+  (`D_RECORDER`).
+- Every settings bag this sink has accepted is the current shape, so there is nothing to migrate.
+
+## Routes
+
+The sink declares both scopes and their paths in its describe (`D_SCOPE`). Core mounts them, owns the
+listener and applies the operator's authentication. The sink adds no listener setting.
+
+| Route | Content type | Contents |
+|---|---|---|
+| `GET /metrics` | `text/plain; version=0.0.4` | The host's metric families |
+| `GET /metrics/hooks` | `text/plain; version=0.0.4; charset=utf-8` | The host's per-hook metric families |
+
+## Exposition behavior
+
+- **`/metrics`**: identifiers are normalized. Families are ordered by kind rank (counters,
+  then gauges, then histograms and summaries together, then any other kind) and then by normalized
+  name, so histograms and summaries interleave by name. When two families share a rank and a name,
+  the `# TYPE` word (`histogram` before `summary`) breaks the tie. Families that share both a wire
+  name and a kind are written as one block, with series in a stable order and a blank line closing each block.
+- **`/metrics/hooks`**: family names are written as handed, except that invalid UTF-8 becomes
+  `U+FFFD`. Families are sorted by name, and each
+  family keeps the sample order it was handed. Blocks are not separated by blank lines.
+- Labels, values and HELP text keep the host's existing escaping. A family with no help, or with
+  empty help, gets no `# HELP` line. In label values and HELP text, bytes that are not valid UTF-8
+  are replaced with `U+FFFD`. In a `/metrics` identifier, each invalid sequence becomes `_`.
+- Histogram samples are spelled `_bucket` (with `le`), `_sum` and `_count`. Summary quantiles are
+  spelled with `quantile`.
+- A scope the sink did not declare returns an empty body. Snapshot bytes that are not well-formed
+  family/sample/label records are refused with `R_INVALID`.
+
+## Limits
+
+The export ABI limits one response body to **16 MiB**. Core may clamp this to its own lower ceiling.
+The sink first counts the exact size of the rendering. If it is larger than 16 MiB, the sink fails
+with `F_LIMIT` before allocating the response body, with this error:
+
+```text
+the rendered snapshot exceeds the export answer limit
+```
+
+This applies to both `GET /metrics` and `GET /metrics/hooks`.
+
+The sink reads the texts core lends in place. Its scratch space depends on the input: exactly sized
+index arenas, plus a wiped buffer for formatted numbers and normalized or escaped text.
+
+## Security
+
+- **Fails closed on configuration.** A missing or zero `buffer_seconds`, a wrongly typed value, or
+  an unknown setting refuses the instance at `open`/`check`. `key_gauge_limit` may be omitted or
+  set to `0`. The refusal is a single line and does not echo the settings bag.
+- **No egress.** The sink opens no connection and fetches nothing. It renders only what core passes
+  to it. Core owns the listener and applies authentication to both routes.
+- **Memory hygiene.** Text that the sink writes itself (formatted numbers, normalized and escaped
+  text) is held in the SDK's `SecureVec`, which wipes itself on drop. A test enforces that wiping
+  goes only through `busbar_plugin_sdk::secure`.
+- **No `unsafe`.** `unsafe_code = "forbid"` applies across the workspace.
+- **Signed distribution.** Busbar verifies first-party tarballs through its embedded P-256 plugin
+  roots, the keys document those roots sign, and the release manifest that the authorized release
+  signer signs. A first-party tarball without a release seal is refused.
+
+To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## Build
 
 ```bash
-cargo build --release -p busbar-export-prometheus-plugin --features dropped-in
+cargo build --release --locked -p busbar-export-prometheus-plugin --lib --features dropped-in
 ```
 
-## Tests
+The `dropped-in` feature is off by default. It emits the single exported `busbar_plugin` symbol, and
+only the dropped-in `cdylib` may carry it.
 
-Build the droppable library and set `BUSBAR_PLUGIN_CDYLIB` to its path using the
-[contributor test instructions](CONTRIBUTING.md#before-you-open-a-pull-request).
+## Tests & conformance
+
+- **Unit tests** cover settings parsing (checking the native parser against the published schema),
+  exposition rendering against a reference renderer, escaping and ordering, the 16 MiB limit and
+  scope content types.
+- **Wire golden tests** (`export-prometheus-plugin/tests/wire_golden.rs`) drive the linked image
+  through its real entry points.
+- **Conformance cases** ([`testing/conformance/cases.toml`](testing/conformance/cases.toml)) cover
+  the describe output (`render` method only, metrics stream), opening the current bag, refusing zero
+  retention and unknown settings, the export suite, and an identity migration.
+
+The wire golden test drives the statically linked `PLUGIN` directly and does not load a built
+library. See
+[CONTRIBUTING.md](CONTRIBUTING.md#before-you-open-a-pull-request) for the full command sequence.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
