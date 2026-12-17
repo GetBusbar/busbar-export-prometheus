@@ -1,0 +1,2 @@
+promtool	bash testing/conformance/check.sh
+openmetrics	bash testing/conformance/check.sh

@@ -43,14 +43,22 @@ fn write_family<'a>(
     }
 }
 
-/// `families` with every help and label value escaped and, when `names`, every identifier
-/// normalized.
+/// `families` with every help and label value escaped and every identifier normalized for its scope.
 fn encode(families: &[MetricFamily], names: bool) -> Vec<MetricFamily> {
     let name = |s: &str, colon| {
         if names {
             sanitized(s, colon)
         } else {
-            s.to_owned()
+            s.chars()
+                .map(|c| {
+                    if c.is_ascii_control() || matches!(c, ' ' | '#' | '{' | '}' | '=' | '"' | ',')
+                    {
+                        '_'
+                    } else {
+                        c
+                    }
+                })
+                .collect()
         }
     };
     families

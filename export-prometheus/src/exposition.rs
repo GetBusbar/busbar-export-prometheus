@@ -15,7 +15,7 @@ use std::ops::Range;
 use busbar_plugin_sdk::typed::export::FamilyKind;
 use busbar_plugin_sdk::typed::{failed::F_LIMIT, Fail, SecureVec};
 
-use crate::encoding::{identifier, number, text, HELP, LABEL, VERBATIM};
+use crate::encoding::{hook_identifier, identifier, number, text, HELP, LABEL};
 
 const TOO_LARGE: &str = "the rendered snapshot exceeds the export answer limit";
 
@@ -229,7 +229,11 @@ impl<'a> Snapshot<'a> {
     pub(crate) fn label(&mut self, key: &'a str, value: &'a [u8]) {
         let whole = self.whole;
         let key = self.spelled(key.as_bytes(), |out, bytes| {
-            whole && identifier(out, bytes, false)
+            if whole {
+                identifier(out, bytes, false)
+            } else {
+                hook_identifier(out, bytes)
+            }
         });
         let value = self.spelled(value, |out, bytes| text(out, bytes, LABEL));
         self.labels.push((key, value));
@@ -283,7 +287,7 @@ impl<'a> Snapshot<'a> {
             if whole {
                 identifier(out, bytes, true)
             } else {
-                text(out, bytes, VERBATIM)
+                hook_identifier(out, bytes)
             }
         });
         let help = help

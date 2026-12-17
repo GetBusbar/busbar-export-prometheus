@@ -14,8 +14,31 @@ use busbar_plugin_sdk::secure::SecureVec;
 pub(super) const LABEL: &[u8] = b"\n\\\"";
 /// The bytes a help text escapes.
 pub(super) const HELP: &[u8] = b"\n\\";
-/// Nothing escaped: a name the hook exposition writes as handed.
-pub(super) const VERBATIM: &[u8] = b"";
+/// Hook exposition identifier (`family` name or `label` key under `/metrics/hooks`): preserves
+/// dots, hyphens and leading digits as handed, while replacing invalid UTF-8 with U+FFFD and
+/// rewriting ASCII control bytes (including `\n`/`\r`) and Prometheus structural delimiters
+/// (`#`, `{`, `}`, `=`, `"`, `,`, space) to `_` so a hook cannot inject exposition lines or break syntax.
+pub(super) fn hook_identifier(out: &mut SecureVec, bytes: &[u8]) -> bool {
+    let bad = |b: u8| {
+        b < 0x20 || b == 0x7f || matches!(b, b' ' | b'#' | b'{' | b'}' | b'=' | b'"' | b',')
+    };
+    if std::str::from_utf8(bytes).is_ok() && !bytes.iter().any(|&b| bad(b)) {
+        return false;
+    }
+    for chunk in bytes.utf8_chunks() {
+        for b in chunk.valid().as_bytes() {
+            if bad(*b) {
+                out.extend_from_slice(b"_");
+            } else {
+                out.extend_from_slice(&[*b]);
+            }
+        }
+        if !chunk.invalid().is_empty() {
+            out.extend_from_slice("\u{fffd}".as_bytes());
+        }
+    }
+    true
+}
 
 /// `bytes` as a metric name (`colon`) or a label key: every character that is not legal where it
 /// stands, and every sequence that is not UTF-8, becomes one `_`.

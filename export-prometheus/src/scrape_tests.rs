@@ -520,6 +520,8 @@ fn a_generated_sweep_renders_as_the_reference_renders_it() {
         b"",
         b"bad\xffname",
         b"x y",
+        b"x\ny",
+        b"x{y}",
     ];
     const KINDS: &[u32] = &[
         FAMILY_COUNTER,
@@ -538,7 +540,7 @@ fn a_generated_sweep_renders_as_the_reference_renders_it() {
         SAMPLE_COUNT,
     ];
     const KEYS: &[&str] = &[
-        "le", "quantile", "pool", "code", "a b", "_", "k9", "9k", "a:b", "é",
+        "le", "quantile", "pool", "code", "a b", "_", "k9", "9k", "a:b", "é", "k\n", "k=\"",
     ];
     const VALUES: &[&[u8]] = &[
         b"",
@@ -1101,4 +1103,20 @@ fn histogram_bound_cache_eviction_and_hash_collisions_preserve_exact_output() {
         samples,
     )];
     same(&families, &numbers);
+}
+
+#[test]
+fn hook_identifiers_sanitize_injection_delimiters_and_controls() {
+    let families = [family(
+        FAMILY_COUNTER,
+        "a\nb#c{d}e=f\"g,h i\r\x7f",
+        None,
+        vec![value(1.0, &[("k\n}x=\"", "v")])],
+    )];
+    assert_eq!(
+        scrape(SCOPE_HOOKS, &families),
+        "# TYPE a_b_c_d_e_f_g_h_i__ counter\n\
+         a_b_c_d_e_f_g_h_i__{k__x__=\"v\"} 1\n",
+        "control bytes and Prometheus delimiters in hook names/label keys must be rewritten to '_'"
+    );
 }
