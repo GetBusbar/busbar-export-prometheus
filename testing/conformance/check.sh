@@ -2,6 +2,7 @@
 set -euo pipefail
 : "${BUSBAR_CONFORMANCE_ACTIVE_TOOLS:?The pinned instruments must be staged by the gate}"
 : "${CONFORMANCE_SUITE:?}"
+: "${BUSBAR_CONFORMANCE_SUBJECT_TEXT:?}"
 tools="$BUSBAR_CONFORMANCE_ACTIVE_TOOLS/$CONFORMANCE_SUITE"
 revision=$(cat "$tools/revision")
 . "$(dirname "$0")/scrape.sh"
