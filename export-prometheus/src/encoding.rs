@@ -18,6 +18,7 @@ pub(super) const HELP: &[u8] = b"\n\\";
 /// dots, hyphens and leading digits as handed, while replacing invalid UTF-8 with U+FFFD and
 /// rewriting ASCII control bytes (including `\n`/`\r`) and Prometheus structural delimiters
 /// (`#`, `{`, `}`, `=`, `"`, `,`, space) to `_` so a hook cannot inject exposition lines or break syntax.
+/// Callers pass non-empty bytes (enforced by `snapshot::render`).
 pub(super) fn hook_identifier(out: &mut SecureVec, bytes: &[u8]) -> bool {
     let bad = |b: u8| {
         b < 0x20 || b == 0x7f || matches!(b, b' ' | b'#' | b'{' | b'}' | b'=' | b'"' | b',')
@@ -42,6 +43,7 @@ pub(super) fn hook_identifier(out: &mut SecureVec, bytes: &[u8]) -> bool {
 
 /// `bytes` as a metric name (`colon`) or a label key: every character that is not legal where it
 /// stands, and every sequence that is not UTF-8, becomes one `_`.
+/// Callers pass non-empty bytes (enforced by `snapshot::render`).
 pub(super) fn identifier(out: &mut SecureVec, bytes: &[u8], colon: bool) -> bool {
     let legal = |b: u8, first: bool| {
         b.is_ascii_alphabetic()
@@ -108,16 +110,25 @@ fn escape(out: &mut SecureVec, mut rest: &[u8], escapes: &[u8]) {
 /// The magnitude below which every whole number is its own shortest decimal: 2^53.
 const WHOLE: f64 = 9_007_199_254_740_992.0;
 
+/// Magnitudes outside `[EXP_MIN, EXP_MAX)` use scientific notation so extreme IEEE values
+/// (such as `1e300` or `5e-324`) stay compact instead of expanding to 300+ decimal digits.
+const EXP_MIN: f64 = 1e-8;
+const EXP_MAX: f64 = 1e22;
+
 /// `v` as a Prometheus scrape reads it: `NaN`, `+Inf`, `-Inf`, else the shortest decimal that reads
-/// back to the same number. A whole number (most counts) is written as the integer it is, which is
-/// the same text for less work; `-0` is not one.
+/// back to the same number, using scientific notation outside `[1e-8, 1e22)` so extreme magnitudes
+/// stay compact. A whole number below `2^53` (most counts) is written as the integer it is, which
+/// is the same text for less work; `-0` is not one.
 pub(super) fn number(out: &mut SecureVec, v: f64) {
+    let abs = v.abs();
     let written = if v.is_nan() {
         out.write_all(b"NaN")
     } else if v.is_infinite() {
         out.write_all(if v > 0.0 { b"+Inf" } else { b"-Inf" })
-    } else if v.abs() < WHOLE && v.fract() == 0.0 && (v != 0.0 || v.is_sign_positive()) {
+    } else if abs < WHOLE && v.fract() == 0.0 && (v != 0.0 || v.is_sign_positive()) {
         write!(out, "{}", v as i64)
+    } else if v != 0.0 && !(EXP_MIN..EXP_MAX).contains(&abs) {
+        write!(out, "{v:e}")
     } else {
         write!(out, "{v}")
     };

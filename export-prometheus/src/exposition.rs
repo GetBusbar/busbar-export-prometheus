@@ -13,11 +13,12 @@ use std::collections::BinaryHeap;
 use std::ops::Range;
 
 use busbar_plugin_sdk::typed::export::FamilyKind;
-use busbar_plugin_sdk::typed::{failed::F_LIMIT, Fail, SecureVec};
+use busbar_plugin_sdk::typed::{failed::F_LIMIT, refused::R_INVALID, Fail, SecureVec};
 
 use crate::encoding::{hook_identifier, identifier, number, text, HELP, LABEL};
 
 const TOO_LARGE: &str = "the rendered snapshot exceeds the export answer limit";
+const DUPLICATE_LABEL: &str = "a metric sample has duplicate label names after normalization";
 
 /// How many bounds the view remembers (one slot each, picked by the bound's bits).
 const BOUNDS: usize = 16;
@@ -268,8 +269,21 @@ impl<'a> Snapshot<'a> {
 
     /// A sample over the labels added since the last one; `suffix` is what its role adds to its
     /// family's name.
-    pub(crate) fn sample(&mut self, suffix: &'static str, value: f64) {
-        let labels = self.samples.last().map_or(0, |s| s.labels.end)..self.labels.len();
+    ///
+    /// # Errors
+    /// REFUSED `R_INVALID` when two labels on the same sample (including a bucket's `le` or a
+    /// summary's `quantile`) normalize to the same label name.
+    pub(crate) fn sample(&mut self, suffix: &'static str, value: f64) -> Result<(), Fail> {
+        let start = self.samples.last().map_or(0, |s| s.labels.end);
+        let labels = start..self.labels.len();
+        for i in start..labels.end {
+            let key = self.get(self.labels[i].0);
+            for j in (i + 1)..labels.end {
+                if self.get(self.labels[j].0) == key {
+                    return Err(Fail::refused_because(R_INVALID, DUPLICATE_LABEL));
+                }
+            }
+        }
         let from = self.held.len();
         number(&mut self.held, value);
         self.samples.push(Sample {
@@ -277,6 +291,7 @@ impl<'a> Snapshot<'a> {
             labels,
             value: from..self.held.len(),
         });
+        Ok(())
     }
 
     /// A family over the samples added since the last one. An empty help is no help (core writes
@@ -491,7 +506,7 @@ mod tests {
     fn render_accepts_a_body_at_the_limit() {
         let snapshot = || {
             let mut view = Snapshot::with_capacity(true, 1, 1, 0);
-            view.sample("", 1.0);
+            view.sample("", 1.0).expect("valid sample");
             view.family(FamilyKind::Gauge, b"temperature", None);
             view
         };
@@ -522,11 +537,11 @@ mod tests {
     #[test]
     fn rank_families_preserves_encounter_order_on_ties() {
         let mut view = Snapshot::with_capacity(true, 3, 3, 0);
-        view.sample("", 1.0);
+        view.sample("", 1.0).expect("valid sample");
         view.family(FamilyKind::Gauge, b"zeta", Some(b"z-help"));
-        view.sample("", 2.0);
+        view.sample("", 2.0).expect("valid sample");
         view.family(FamilyKind::Counter, b"alpha-a", Some(b"first-help"));
-        view.sample("", 3.0);
+        view.sample("", 3.0).expect("valid sample");
         view.family(FamilyKind::Counter, b"alpha.a", Some(b"second-help"));
         let body = view.render(4096).expect("renders");
         let text = std::str::from_utf8(body.as_slice()).expect("utf8");

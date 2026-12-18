@@ -18,6 +18,8 @@ const STRAY_RECORD: &str = "the metric snapshot holds a record that is not a fam
 const UNKNOWN_IN_FAMILY: &str = "a metric family holds a record that is not a name, help or sample";
 const UNKNOWN_IN_SAMPLE: &str = "a metric sample holds a record that is not a label";
 const NO_NAME: &str = "a metric family has no name";
+const EMPTY_NAME: &str = "a metric family name is empty";
+const EMPTY_LABEL_KEY: &str = "a metric label key is empty";
 const DUPLICATE_NAME: &str = "a metric family has more than one name";
 const DUPLICATE_HELP: &str = "a metric family has more than one help record";
 const BAD_ROLE: &str = "a metric sample has a role this sink does not know";
@@ -60,12 +62,15 @@ fn sample<'a>(view: &mut Snapshot<'a>, sample: Sample<'a>) -> Result<(), Fail> {
         let Some((key, value)) = label? else {
             return Err(invalid(UNKNOWN_IN_SAMPLE));
         };
+        if key.is_empty() {
+            return Err(invalid(EMPTY_LABEL_KEY));
+        }
         view.label(key, value);
     }
     if let Some(key) = bound {
         view.bound(key, sample.bound());
     }
-    view.sample(suffix, sample.value());
+    view.sample(suffix, sample.value())?;
     Ok(())
 }
 
@@ -90,6 +95,9 @@ pub(crate) fn render(scope: Scope, snapshot: Lent<'_>) -> Result<SecureVec, Fail
         for part in family.parts() {
             match part? {
                 FamilyPart::Name(body) => {
+                    if body.is_empty() {
+                        return Err(invalid(EMPTY_NAME));
+                    }
                     if name.replace(body).is_some() {
                         return Err(invalid(DUPLICATE_NAME));
                     }
