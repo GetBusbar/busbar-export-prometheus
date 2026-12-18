@@ -8,17 +8,32 @@
 //! written once into the view's own buffer, which wipes itself when the view drops. Families,
 //! samples and labels live in three flat arenas sized exactly up front, the stable order is lists of
 //! indices, and the rendering is counted, then written once into a buffer of exactly that size.
+//! Before it is counted the view is checked: a snapshot no Prometheus parser reads as one meaning
+//! (a name two kinds claim, a series twice, a broken distribution) is refused `R_INVALID`.
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::ops::Range;
 
-use busbar_plugin_sdk::typed::export::FamilyKind;
+use busbar_plugin_sdk::typed::export::{FamilyKind, Role};
 use busbar_plugin_sdk::typed::{failed::F_LIMIT, refused::R_INVALID, Fail, SecureVec};
 
-use crate::encoding::{hook_identifier, identifier, number, text, HELP, LABEL};
+use crate::encoding::{identifier, number, text, HELP, LABEL};
 
 const TOO_LARGE: &str = "the rendered snapshot exceeds the export answer limit";
-const DUPLICATE_LABEL: &str = "a metric sample has duplicate label names after normalization";
+const EMPTY_NAME: &str = "a metric family has an empty name";
+const EMPTY_KEY: &str = "a metric label has an empty key";
+const KIND_CLASH: &str = "metric families of different kinds share one name";
+const ROLE_OUTSIDE_KIND: &str = "a metric sample has a role its family's kind does not hold";
+const RESERVED_LABEL: &str = "a metric sample carries the label its family's kind writes itself";
+const DUPLICATE_LABEL: &str = "a metric sample has two labels of one name";
+const DUPLICATE_SERIES: &str = "two metric samples share one name and label set";
+const BAD_BUCKETS: &str =
+    "a histogram's buckets are not ascending, cumulative and closed by +Inf holding its count";
+const BAD_QUANTILES: &str = "a summary's quantiles are not ascending between 0 and 1";
+
+fn invalid(why: &'static str) -> Fail {
+    Fail::refused_because(R_INVALID, why)
+}
 
 /// How many bounds the view remembers (one slot each, picked by the bound's bits).
 const BOUNDS: usize = 16;
@@ -45,17 +60,103 @@ struct Family<'a> {
 }
 
 struct Sample {
-    /// What its role adds to its family's name: `_bucket`, `_sum`, `_count`, or nothing.
-    suffix: &'static str,
+    role: Role,
     labels: Range<usize>,
     /// Its value, a range of the view's own buffer.
     value: Range<usize>,
+    /// Its value and bound as numbers, for the series checks.
+    number: f64,
+    bound: f64,
+}
+
+/// What `role` adds to its family's name (`_bucket`, `_sum`, `_count`, or nothing), and the label
+/// it writes its bound as (a bucket's `le`, a quantile's `quantile`).
+const fn spelling(role: Role) -> (&'static str, Option<&'static str>) {
+    match role {
+        Role::Bucket => ("_bucket", Some("le")),
+        Role::Quantile => ("", Some("quantile")),
+        Role::Sum => ("_sum", None),
+        Role::Count => ("_count", None),
+        Role::Value | Role::Unknown => ("", None),
+    }
+}
+
+/// Whether a family of `kind` holds samples of `role`.
+fn holds(kind: FamilyKind, role: Role) -> bool {
+    match kind {
+        FamilyKind::Histogram => matches!(role, Role::Bucket | Role::Sum | Role::Count),
+        FamilyKind::Summary => matches!(role, Role::Quantile | Role::Sum | Role::Count),
+        _ => role == Role::Value,
+    }
+}
+
+/// A role a series holds once, `seen` before.
+fn once(seen: bool) -> Result<(), Fail> {
+    if seen {
+        Err(invalid(DUPLICATE_SERIES))
+    } else {
+        Ok(())
+    }
+}
+
+/// A bound `next` after `last` in a series that holds each bound once, ascending.
+fn ascending(last: Option<f64>, next: f64, bad: &'static str) -> Result<(), Fail> {
+    match last {
+        Some(last) if next == last => Err(invalid(DUPLICATE_SERIES)),
+        Some(last) if next < last => Err(invalid(bad)),
+        _ => Ok(()),
+    }
+}
+
+/// What one series of a block has shown so far, in the order handed.
+#[derive(Default)]
+struct Series {
+    value: bool,
+    sum: bool,
+    count: Option<f64>,
+    /// The last bucket's bound and value.
+    bucket: Option<(f64, f64)>,
+    quantile: Option<f64>,
+}
+
+impl Series {
+    fn add(&mut self, sample: &Sample) -> Result<(), Fail> {
+        let (value, bound) = (sample.number, sample.bound);
+        match sample.role {
+            Role::Bucket if bound.is_nan() || value.is_nan() => Err(invalid(BAD_BUCKETS)),
+            Role::Bucket if self.bucket.is_some_and(|(_, below)| value < below) => {
+                Err(invalid(BAD_BUCKETS))
+            }
+            Role::Bucket => {
+                ascending(self.bucket.map(|(last, _)| last), bound, BAD_BUCKETS)?;
+                self.bucket = Some((bound, value));
+                Ok(())
+            }
+            Role::Quantile if !(0.0..=1.0).contains(&bound) => Err(invalid(BAD_QUANTILES)),
+            Role::Quantile => {
+                ascending(self.quantile, bound, BAD_QUANTILES)?;
+                self.quantile = Some(bound);
+                Ok(())
+            }
+            Role::Sum => once(std::mem::replace(&mut self.sum, true)),
+            Role::Count => once(self.count.replace(value).is_some()),
+            Role::Value | Role::Unknown => once(std::mem::replace(&mut self.value, true)),
+        }
+    }
+
+    /// A series with buckets closes with its `+Inf` bucket, which holds its count.
+    fn close(&self) -> Result<(), Fail> {
+        match (self.bucket, self.count) {
+            (Some((bound, _)), _) if bound != f64::INFINITY => Err(invalid(BAD_BUCKETS)),
+            (Some((_, all)), Some(count)) if all != count => Err(invalid(BAD_BUCKETS)),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// A family kind's word in `# TYPE`, its place in the host exposition's order (counters, gauges,
 /// distributions, then any other), and the label it sets aside from its series: a histogram's
-/// `le`, a summary's `quantile`. Other kinds (and a caller's own `quantile` on a histogram, `le`
-/// on a summary) key on every label.
+/// `le`, a summary's `quantile`, which only the kind writes. Other kinds key on every label.
 const fn kind(kind: FamilyKind) -> (&'static str, u8, Option<&'static [u8]>) {
     match kind {
         FamilyKind::Counter => ("counter", 0, None),
@@ -68,10 +169,10 @@ const fn kind(kind: FamilyKind) -> (&'static str, u8, Option<&'static [u8]>) {
 
 /// A snapshot viewed for rendering, every text as the exposition spells it.
 pub(crate) struct Snapshot<'a> {
-    /// The host exposition (`/metrics`): identifiers normalized, families by kind then name,
-    /// families sharing a wire name one block, each block's series in order, a blank line closing
-    /// each block. Otherwise the hook exposition (`/metrics/hooks`): identifiers as handed,
-    /// families by name, each family's samples in the order handed, no blank line.
+    /// The host exposition (`/metrics`): families by kind then name, families sharing a wire name
+    /// one block, each block's series in order, a blank line closing each block. Otherwise the hook
+    /// exposition (`/metrics/hooks`): families by name, families sharing a name one block, its
+    /// samples in the order handed, no blank line. Both normalize identifiers.
     whole: bool,
     families: Vec<Family<'a>>,
     samples: Vec<Sample>,
@@ -84,7 +185,9 @@ pub(crate) struct Snapshot<'a> {
     bounds: [Option<(u64, (usize, usize))>; BOUNDS],
     /// The families in the exposition's order, laid out after decoding.
     ranked: Vec<usize>,
-    /// The host exposition's samples, block by block, each block's in the order of their series.
+    /// Each sample's labels by key (laid out as `labels`), so the checks ignore the order handed.
+    canon: Vec<usize>,
+    /// The samples, block by block, each block's in the order it writes them.
     order: Vec<usize>,
 }
 
@@ -120,17 +223,18 @@ impl PartialEq for SeriesRun<'_, '_> {
 
 impl Eq for SeriesRun<'_, '_> {}
 
-/// A family at its place in the exposition's order.
+/// A family at its place in the exposition's order, or (`by_name`) in the order of names alone.
 struct Ranked<'s, 'a> {
     view: &'s Snapshot<'a>,
     family: usize,
+    by_name: bool,
 }
 
 impl Ord for Ranked<'_, '_> {
     fn cmp(&self, other: &Self) -> Ordering {
         self.view
-            .rank(self.family)
-            .cmp(&other.view.rank(other.family))
+            .rank(self.family, self.by_name)
+            .cmp(&other.view.rank(other.family, other.by_name))
             // Equal ranks keep the order handed.
             .then_with(|| self.family.cmp(&other.family))
     }
@@ -149,6 +253,70 @@ impl PartialEq for Ranked<'_, '_> {
 }
 
 impl Eq for Ranked<'_, '_> {}
+
+/// A label of one sample, in the order of its key as written.
+struct Keyed<'s, 'a> {
+    view: &'s Snapshot<'a>,
+    label: usize,
+}
+
+impl Keyed<'_, '_> {
+    fn key(&self) -> &[u8] {
+        self.view.get(self.view.labels[self.label].0)
+    }
+}
+
+impl Ord for Keyed<'_, '_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.key()
+            .cmp(other.key())
+            .then_with(|| self.label.cmp(&other.label))
+    }
+}
+
+impl PartialOrd for Keyed<'_, '_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Keyed<'_, '_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Keyed<'_, '_> {}
+
+/// A sample of a block, in the order of its series whatever order its labels came in, then handed.
+struct Canon<'s, 'a> {
+    view: &'s Snapshot<'a>,
+    aside: Option<&'static [u8]>,
+    sample: usize,
+}
+
+impl Ord for Canon<'_, '_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.view
+            .canonical(self.sample, self.aside)
+            .cmp(other.view.canonical(other.sample, other.aside))
+            .then_with(|| self.sample.cmp(&other.sample))
+    }
+}
+
+impl PartialOrd for Canon<'_, '_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Canon<'_, '_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Canon<'_, '_> {}
 
 /// Where the rendering goes: its size counted, then its bytes written.
 trait Sink {
@@ -201,7 +369,8 @@ impl<'a> Snapshot<'a> {
             held: SecureVec::new(),
             bounds: [None; BOUNDS],
             ranked: Vec::with_capacity(families),
-            order: Vec::with_capacity(if whole { samples } else { 0 }),
+            canon: Vec::with_capacity(labels),
+            order: Vec::with_capacity(samples),
         }
     }
 
@@ -228,14 +397,7 @@ impl<'a> Snapshot<'a> {
 
     /// The next label of the sample being added.
     pub(crate) fn label(&mut self, key: &'a str, value: &'a [u8]) {
-        let whole = self.whole;
-        let key = self.spelled(key.as_bytes(), |out, bytes| {
-            if whole {
-                identifier(out, bytes, false)
-            } else {
-                hook_identifier(out, bytes)
-            }
-        });
+        let key = self.spelled(key.as_bytes(), |out, bytes| identifier(out, bytes, false));
         let value = self.spelled(value, |out, bytes| text(out, bytes, LABEL));
         self.labels.push((key, value));
     }
@@ -243,7 +405,7 @@ impl<'a> Snapshot<'a> {
     /// The label a sample's role writes after its own: a bucket's `le`, a quantile's `quantile`.
     /// A bound written a moment ago is not written again: every series of a histogram repeats the
     /// same few.
-    pub(crate) fn bound(&mut self, key: &'static str, bound: f64) {
+    fn bound(&mut self, key: &'static str, bound: f64) {
         let bits = bound.to_bits();
         let slot = bound_slot(bits);
         let known = self
@@ -267,44 +429,28 @@ impl<'a> Snapshot<'a> {
         self.labels.push((key, Text::Held(value.0, value.1)));
     }
 
-    /// A sample over the labels added since the last one; `suffix` is what its role adds to its
-    /// family's name.
-    ///
-    /// # Errors
-    /// REFUSED `R_INVALID` when two labels on the same sample (including a bucket's `le` or a
-    /// summary's `quantile`) normalize to the same label name.
-    pub(crate) fn sample(&mut self, suffix: &'static str, value: f64) -> Result<(), Fail> {
-        let start = self.samples.last().map_or(0, |s| s.labels.end);
-        let labels = start..self.labels.len();
-        for i in start..labels.end {
-            let key = self.get(self.labels[i].0);
-            for j in (i + 1)..labels.end {
-                if self.get(self.labels[j].0) == key {
-                    return Err(Fail::refused_because(R_INVALID, DUPLICATE_LABEL));
-                }
-            }
+    /// A sample of `role` over the labels added since the last one, then the label its `bound` is
+    /// written as when its role has one.
+    pub(crate) fn sample(&mut self, role: Role, value: f64, bound: f64) {
+        if let Some(key) = spelling(role).1 {
+            self.bound(key, bound);
         }
+        let labels = self.samples.last().map_or(0, |s| s.labels.end)..self.labels.len();
         let from = self.held.len();
         number(&mut self.held, value);
         self.samples.push(Sample {
-            suffix,
+            role,
             labels,
             value: from..self.held.len(),
+            number: value,
+            bound,
         });
-        Ok(())
     }
 
     /// A family over the samples added since the last one. An empty help is no help (core writes
     /// one for every family).
     pub(crate) fn family(&mut self, kind: FamilyKind, name: &'a [u8], help: Option<&'a [u8]>) {
-        let whole = self.whole;
-        let name = self.spelled(name, |out, bytes| {
-            if whole {
-                identifier(out, bytes, true)
-            } else {
-                hook_identifier(out, bytes)
-            }
-        });
+        let name = self.spelled(name, |out, bytes| identifier(out, bytes, true));
         let help = help
             .filter(|help| !help.is_empty())
             .map(|help| self.spelled(help, |out, bytes| text(out, bytes, HELP)));
@@ -318,12 +464,12 @@ impl<'a> Snapshot<'a> {
     }
 
     /// Where family `f` orders: in the host exposition by kind, name, then kind word; in the hook
-    /// exposition by name.
-    fn rank(&self, f: usize) -> (u8, &[u8], &'static str) {
+    /// exposition (or `by_name`) by name.
+    fn rank(&self, f: usize, by_name: bool) -> (u8, &[u8], &'static str) {
         let family = &self.families[f];
         let name = self.get(family.name);
         match kind(family.kind) {
-            (word, rank, _) if self.whole => (rank, name, word),
+            (word, rank, _) if self.whole && !by_name => (rank, name, word),
             _ => (0, name, ""),
         }
     }
@@ -337,13 +483,139 @@ impl<'a> Snapshot<'a> {
             let view = &*self;
             let mut heap = BinaryHeap::with_capacity(view.families.len());
             for family in 0..view.families.len() {
-                heap.push(Reverse(Ranked { view, family }));
+                heap.push(Reverse(Ranked {
+                    view,
+                    family,
+                    by_name: false,
+                }));
             }
             while let Some(Reverse(next)) = heap.pop() {
                 ranked.push(next.family);
             }
         }
         self.ranked = ranked;
+    }
+
+    /// Every family is named, and families sharing a wire name share its `# TYPE` word: a parser
+    /// refuses a second `# TYPE` for one name.
+    fn check_names(&self) -> Result<(), Fail> {
+        let mut heap = BinaryHeap::with_capacity(self.families.len());
+        for family in 0..self.families.len() {
+            heap.push(Reverse(Ranked {
+                view: self,
+                family,
+                by_name: true,
+            }));
+        }
+        let mut last: Option<&Family<'a>> = None;
+        while let Some(Reverse(next)) = heap.pop() {
+            let family = &self.families[next.family];
+            let name = self.get(family.name);
+            if name.is_empty() {
+                return Err(invalid(EMPTY_NAME));
+            }
+            let clash = last.is_some_and(|last| {
+                self.get(last.name) == name && kind(last.kind).0 != kind(family.kind).0
+            });
+            if clash {
+                return Err(invalid(KIND_CLASH));
+            }
+            last = Some(family);
+        }
+        Ok(())
+    }
+
+    /// Every sample has a role its family's kind holds and named, distinct label keys, none the
+    /// one its kind writes itself; `canon` is laid out as each sample's labels by key.
+    fn check_samples(&mut self) -> Result<(), Fail> {
+        let mut canon = std::mem::take(&mut self.canon);
+        canon.clear();
+        let checked = self.sort_labels(&mut canon);
+        self.canon = canon;
+        checked
+    }
+
+    fn sort_labels(&self, canon: &mut Vec<usize>) -> Result<(), Fail> {
+        let mut keys = BinaryHeap::new();
+        for family in &self.families {
+            let aside = kind(family.kind).2;
+            for sample in &self.samples[family.samples.clone()] {
+                if !holds(family.kind, sample.role) {
+                    return Err(invalid(ROLE_OUTSIDE_KIND));
+                }
+                // The role's own bound, when it has one, is the sample's last label.
+                let own = sample.labels.end - usize::from(spelling(sample.role).1.is_some());
+                for label in sample.labels.clone() {
+                    let key = self.get(self.labels[label].0);
+                    if key.is_empty() {
+                        return Err(invalid(EMPTY_KEY));
+                    }
+                    if label < own && Some(key) == aside {
+                        return Err(invalid(RESERVED_LABEL));
+                    }
+                    keys.push(Reverse(Keyed { view: self, label }));
+                }
+                let mut last = None;
+                while let Some(Reverse(next)) = keys.pop() {
+                    let key = self.get(self.labels[next.label].0);
+                    if last == Some(key) {
+                        return Err(invalid(DUPLICATE_LABEL));
+                    }
+                    last = Some(key);
+                    canon.push(next.label);
+                }
+            }
+        }
+        debug_assert_eq!(canon.len(), self.labels.len(), "every label is a sample's");
+        Ok(())
+    }
+
+    /// Within each block no two samples are one series, and every distribution series is whole.
+    fn check_series(&self) -> Result<(), Fail> {
+        let mut checked = Ok(());
+        let mut heap = BinaryHeap::new();
+        self.blocks(|group, _| {
+            if checked.is_ok() {
+                checked = self.check_block(group, &mut heap);
+            }
+        });
+        checked
+    }
+
+    fn check_block<'s>(
+        &'s self,
+        group: &[usize],
+        heap: &mut BinaryHeap<Reverse<Canon<'s, 'a>>>,
+    ) -> Result<(), Fail> {
+        let aside = kind(self.families[group[0]].kind).2;
+        heap.clear();
+        for &f in group {
+            for sample in self.families[f].samples.clone() {
+                heap.push(Reverse(Canon {
+                    view: self,
+                    aside,
+                    sample,
+                }));
+            }
+        }
+        let mut series = Series::default();
+        let mut first = None;
+        while let Some(Reverse(next)) = heap.pop() {
+            match first {
+                Some(s)
+                    if self
+                        .canonical(s, aside)
+                        .eq(self.canonical(next.sample, aside)) => {}
+                Some(_) => {
+                    series.close()?;
+                    series = Series::default();
+                    first = Some(next.sample);
+                }
+                None => first = Some(next.sample),
+            }
+            series.add(&self.samples[next.sample])?;
+        }
+        series.close()
     }
 
     /// The series of sample `s`: its labels as written, the one named `aside` left out.
@@ -358,42 +630,60 @@ impl<'a> Snapshot<'a> {
             .filter(move |&(key, _)| Some(key) != aside)
     }
 
-    /// Every block of the exposition in order, handed to `each` as its families and its samples.
-    /// In the host exposition the families sharing a wire name and kind are one block (distinct
-    /// raw names can normalize to one), its samples a range of `order`; in the hook exposition
-    /// each family is its own block, its samples its own, as handed.
+    /// The series of sample `s` whatever order its labels came in: its labels by key, the one
+    /// named `aside` left out.
+    fn canonical<'s>(
+        &'s self,
+        s: usize,
+        aside: Option<&'static [u8]>,
+    ) -> impl Iterator<Item = (&'s [u8], &'s [u8])> {
+        self.canon[self.samples[s].labels.clone()]
+            .iter()
+            .map(|&label| {
+                let (key, value) = self.labels[label];
+                (self.get(key), self.get(value))
+            })
+            .filter(move |&(key, _)| Some(key) != aside)
+    }
+
+    /// Every block of the exposition in order, handed to `each` as its families and its range of
+    /// `order`: the families sharing a wire name (and, in the host exposition, a kind) are one
+    /// block, as distinct raw names can normalize to one.
     fn blocks<'s>(&'s self, mut each: impl FnMut(&'s [usize], Range<usize>)) {
         let mut rest = self.ranked.as_slice();
         let mut placed = 0;
         while let Some(&first) = rest.first() {
-            let rank = self.rank(first);
-            let (group, others) = rest.split_at(if self.whole {
-                rest.iter().take_while(|&&f| self.rank(f) == rank).count()
-            } else {
-                1
-            });
-            let rows = if self.whole {
-                let samples: usize = group.iter().map(|&f| self.families[f].samples.len()).sum();
-                placed..placed + samples
-            } else {
-                self.families[first].samples.clone()
-            };
+            let rank = self.rank(first, false);
+            let (group, others) = rest.split_at(
+                rest.iter()
+                    .take_while(|&&f| self.rank(f, false) == rank)
+                    .count(),
+            );
+            let samples: usize = group.iter().map(|&f| self.families[f].samples.len()).sum();
+            let rows = placed..placed + samples;
             placed = rows.end;
             each(group, rows);
             rest = others;
         }
     }
 
-    /// Lay out each host block's samples in series order. Keep consecutive samples of one series
-    /// together, such as a histogram's buckets, sum and count.
+    /// Lay out each block's samples: in the host exposition in series order, consecutive samples
+    /// of one series kept together (a histogram's buckets, sum and count); in the hook exposition
+    /// family after family, each as handed.
     fn place(&mut self) {
         let mut order = std::mem::take(&mut self.order);
+        order.clear();
         {
             let view = &*self;
-            let mut largest_block = 0;
-            view.blocks(|_, rows| largest_block = largest_block.max(rows.len()));
-            let mut runs = BinaryHeap::with_capacity(largest_block);
+            // Grows to the most runs one block holds, then is reused.
+            let mut runs = BinaryHeap::new();
             view.blocks(|group, _| {
+                if !view.whole {
+                    for &f in group {
+                        order.extend(view.families[f].samples.clone());
+                    }
+                    return;
+                }
                 let aside = kind(view.families[group[0]].kind).2;
                 for &f in group {
                     let mut rest = view.families[f].samples.clone();
@@ -437,9 +727,9 @@ impl<'a> Snapshot<'a> {
             out.put(kind(family.kind).0.as_bytes());
             out.put(b"\n");
             for row in rows {
-                let sample = &self.samples[if self.whole { self.order[row] } else { row }];
+                let sample = &self.samples[self.order[row]];
                 out.put(name);
-                out.put(sample.suffix.as_bytes());
+                out.put(spelling(sample.role).0.as_bytes());
                 let labels = &self.labels[sample.labels.clone()];
                 for (i, &(key, value)) in labels.iter().enumerate() {
                     out.put(if i == 0 { b"{" } else { b"," });
@@ -464,12 +754,14 @@ impl<'a> Snapshot<'a> {
     /// The exposition, in a buffer of exactly its size.
     ///
     /// # Errors
-    /// FAILED `F_LIMIT` when it is larger than `limit` bytes; no buffer is allocated for it then.
+    /// REFUSED `R_INVALID` for a snapshot the checks above refuse; FAILED `F_LIMIT` when it is
+    /// larger than `limit` bytes, no buffer allocated for it then.
     pub(crate) fn render(mut self, limit: usize) -> Result<SecureVec, Fail> {
         self.rank_families();
-        if self.whole {
-            self.place();
-        }
+        self.check_names()?;
+        self.check_samples()?;
+        self.check_series()?;
+        self.place();
         let mut size = Count::default();
         self.write(&mut size);
         if size.overflowed || size.bytes > limit {
@@ -485,7 +777,7 @@ impl<'a> Snapshot<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Count, FamilyKind, Sink, Snapshot, F_LIMIT};
+    use super::{Count, FamilyKind, Role, Sink, Snapshot, F_LIMIT};
 
     #[test]
     fn count_saturates_on_overflow() {
@@ -506,7 +798,7 @@ mod tests {
     fn render_accepts_a_body_at_the_limit() {
         let snapshot = || {
             let mut view = Snapshot::with_capacity(true, 1, 1, 0);
-            view.sample("", 1.0).expect("valid sample");
+            view.sample(Role::Value, 1.0, f64::NAN);
             view.family(FamilyKind::Gauge, b"temperature", None);
             view
         };
@@ -536,19 +828,81 @@ mod tests {
 
     #[test]
     fn rank_families_preserves_encounter_order_on_ties() {
-        let mut view = Snapshot::with_capacity(true, 3, 3, 0);
-        view.sample("", 1.0).expect("valid sample");
+        let mut view = Snapshot::with_capacity(true, 3, 3, 2);
+        view.sample(Role::Value, 1.0, f64::NAN);
         view.family(FamilyKind::Gauge, b"zeta", Some(b"z-help"));
-        view.sample("", 2.0).expect("valid sample");
+        view.label("i", b"1");
+        view.sample(Role::Value, 2.0, f64::NAN);
         view.family(FamilyKind::Counter, b"alpha-a", Some(b"first-help"));
-        view.sample("", 3.0).expect("valid sample");
+        view.label("i", b"2");
+        view.sample(Role::Value, 3.0, f64::NAN);
         view.family(FamilyKind::Counter, b"alpha.a", Some(b"second-help"));
         let body = view.render(4096).expect("renders");
         let text = std::str::from_utf8(body.as_slice()).expect("utf8");
         assert_eq!(
             text,
-            "# HELP alpha_a first-help\n# TYPE alpha_a counter\nalpha_a 2\nalpha_a 3\n\n\
+            "# HELP alpha_a first-help\n# TYPE alpha_a counter\nalpha_a{i=\"1\"} 2\nalpha_a{i=\"2\"} 3\n\n\
              # HELP zeta z-help\n# TYPE zeta gauge\nzeta 1\n\n"
+        );
+    }
+
+    /// The refusal of `view` rendered: its code and words.
+    fn refused(view: Snapshot<'_>) -> (u32, String) {
+        let Err(fail) = view.render(4096) else {
+            panic!("the view rendered")
+        };
+        (fail.code(), fail.text().to_string())
+    }
+
+    #[test]
+    fn one_series_twice_is_refused_whatever_order_its_labels_came_in() {
+        for whole in [true, false] {
+            let mut view = Snapshot::with_capacity(whole, 2, 2, 4);
+            view.label("a", b"1");
+            view.label("b", b"2");
+            view.sample(Role::Value, 1.0, f64::NAN);
+            view.family(FamilyKind::Gauge, b"g.x", None);
+            view.label("b", b"2");
+            view.label("a", b"1");
+            view.sample(Role::Value, 2.0, f64::NAN);
+            view.family(FamilyKind::Gauge, b"g-x", None);
+            assert_eq!(
+                refused(view),
+                (super::R_INVALID, super::DUPLICATE_SERIES.to_string()),
+                "whole {whole}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_wire_name_of_two_kinds_is_refused() {
+        for whole in [true, false] {
+            let mut view = Snapshot::with_capacity(whole, 2, 2, 0);
+            view.sample(Role::Value, 1.0, f64::NAN);
+            view.family(FamilyKind::Counter, b"a.b", None);
+            view.sample(Role::Value, 2.0, f64::NAN);
+            view.family(FamilyKind::Gauge, b"a_b", None);
+            assert_eq!(
+                refused(view),
+                (super::R_INVALID, super::KIND_CLASH.to_string()),
+                "whole {whole}"
+            );
+        }
+    }
+
+    #[test]
+    fn hook_families_sharing_a_wire_name_are_one_block() {
+        let mut view = Snapshot::with_capacity(false, 2, 2, 2);
+        view.label("i", b"2");
+        view.sample(Role::Value, 2.0, f64::NAN);
+        view.family(FamilyKind::Counter, b"b.c", None);
+        view.label("i", b"1");
+        view.sample(Role::Value, 1.0, f64::NAN);
+        view.family(FamilyKind::Counter, b"b_c", Some(b"h"));
+        let body = view.render(4096).expect("renders");
+        assert_eq!(
+            body.as_slice(),
+            b"# HELP b_c h\n# TYPE b_c counter\nb_c{i=\"2\"} 2\nb_c{i=\"1\"} 1\n"
         );
     }
 }

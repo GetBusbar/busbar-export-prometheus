@@ -32,25 +32,35 @@ const ZERO_RETENTION: &str =
      the recording cost. Name a positive retention window in seconds, or set \
      telemetry.enabled: false to disable /metrics";
 
+/// The refusal of a bag that is not a JSON object (serde reads a struct from an array too).
+const NOT_AN_OBJECT: &str = "settings: the settings bag is not a JSON object";
+
 /// Maximum length in bytes of the sanitized serde message in a one-line `R_CONFIG` refusal.
 const MAX_ERROR_LEN: usize = 256;
 
 /// Escapes ASCII/Unicode control characters (including `\n`, `\r`, `\t`) and bounds the length so
 /// an attacker- or operator-controlled unknown field name cannot inject log lines or bloat replies.
 fn sanitize(text: &str) -> String {
+    const ELLIPSIS: &str = "...";
     let mut out = String::with_capacity(text.len().min(MAX_ERROR_LEN));
     for c in text.chars() {
         if c.is_control() {
             for esc in c.escape_default() {
                 if out.len() + esc.len_utf8() > MAX_ERROR_LEN {
-                    out.push_str("...");
+                    while out.len() + ELLIPSIS.len() > MAX_ERROR_LEN {
+                        out.pop();
+                    }
+                    out.push_str(ELLIPSIS);
                     return out;
                 }
                 out.push(esc);
             }
         } else {
             if out.len() + c.len_utf8() > MAX_ERROR_LEN {
-                out.push_str("...");
+                while out.len() + ELLIPSIS.len() > MAX_ERROR_LEN {
+                    out.pop();
+                }
+                out.push_str(ELLIPSIS);
                 return out;
             }
             out.push(c);
@@ -85,6 +95,9 @@ fn words(e: &sonic_rs::Error) -> String {
 pub(crate) fn check(bytes: &[u8]) -> Result<(), Fail> {
     let bag: Bag = sonic_rs::from_slice(bytes)
         .map_err(|e| Fail::refused_because(R_CONFIG, format!("settings: {}", words(&e))))?;
+    if bytes.trim_ascii_start().first() != Some(&b'{') {
+        return Err(Fail::refused_because(R_CONFIG, NOT_AN_OBJECT));
+    }
     if bag.buffer_seconds == 0 {
         return Err(Fail::refused_because(R_CONFIG, ZERO_RETENTION));
     }

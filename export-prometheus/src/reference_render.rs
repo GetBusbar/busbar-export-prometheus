@@ -4,8 +4,10 @@
 //! THE REFERENCE RENDERER (tests only): the exposition as the sink rendered it before the
 //! borrowed-view engine (`crate::exposition`), over the tests' text model: every text copied and
 //! encoded up front, families ordered by sorting, each family's series grouped through a map of
-//! label sets. The engine is held byte-for-byte to it by `crate::scrape_tests`.
+//! label sets. What it refuses (`None`) is decided the same way, by sorting and maps. The engine is
+//! held byte-for-byte to it by `crate::scrape_tests`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::encoding_tests::{escaped, sanitized};
@@ -26,9 +28,10 @@ fn write_family<'a>(
     let _ = writeln!(out, "# TYPE {} {}", f.name, f.kind);
     for s in samples {
         out.push_str(&s.name);
-        if !s.labels.is_empty() {
+        let labels: Vec<_> = s.labels.iter().chain(&s.bound).collect();
+        if !labels.is_empty() {
             out.push('{');
-            for (i, (k, v)) in s.labels.iter().enumerate() {
+            for (i, (k, v)) in labels.into_iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
@@ -43,40 +46,25 @@ fn write_family<'a>(
     }
 }
 
-/// `families` with every help and label value escaped and every identifier normalized for its scope.
-fn encode(families: &[MetricFamily], names: bool) -> Vec<MetricFamily> {
-    let name = |s: &str, colon| {
-        if names {
-            sanitized(s, colon)
-        } else {
-            s.chars()
-                .map(|c| {
-                    if c.is_ascii_control() || matches!(c, ' ' | '#' | '{' | '}' | '=' | '"' | ',')
-                    {
-                        '_'
-                    } else {
-                        c
-                    }
-                })
-                .collect()
-        }
-    };
+/// `families` with every help and label value escaped and every identifier normalized.
+fn encode(families: &[MetricFamily]) -> Vec<MetricFamily> {
     families
         .iter()
         .map(|family| MetricFamily {
-            name: name(&family.name, true),
+            name: sanitized(&family.name, true),
             kind: family.kind.clone(),
             help: family.help.as_deref().map(|s| escaped(s, false)),
             samples: family
                 .samples
                 .iter()
                 .map(|sample| MetricSample {
-                    name: name(&sample.name, true),
+                    name: sanitized(&sample.name, true),
                     labels: sample
                         .labels
                         .iter()
-                        .map(|(key, value)| (name(key, false), escaped(value, true)))
+                        .map(|(key, value)| (sanitized(key, false), escaped(value, true)))
                         .collect(),
+                    bound: sample.bound.clone(),
                     value: sample.value.clone(),
                 })
                 .collect(),
@@ -84,19 +72,140 @@ fn encode(families: &[MetricFamily], names: bool) -> Vec<MetricFamily> {
         .collect()
 }
 
-pub(crate) fn render_hooks_owned(families: &[MetricFamily]) -> String {
-    let families = encode(families, false);
+/// The label only a distribution kind writes (its samples' bound).
+fn aside(kind: &str) -> Option<&'static str> {
+    match kind {
+        "histogram" => Some("le"),
+        "summary" => Some("quantile"),
+        _ => None,
+    }
+}
+
+/// Whether encoded `families` read as one exposition: named families, one kind per name, roles
+/// their kind holds, named distinct label keys (the kind's own one reserved), and no series twice
+/// or broken within each block.
+fn valid(families: &[MetricFamily]) -> bool {
+    let mut kinds: BTreeMap<&str, &str> = BTreeMap::new();
+    for f in families {
+        if f.name.is_empty() || *kinds.entry(&f.name).or_insert(&f.kind) != f.kind {
+            return false;
+        }
+        for s in &f.samples {
+            let suffix = &s.name[f.name.len()..];
+            let bound = s.bound.is_some();
+            let holds = match f.kind.as_str() {
+                "histogram" => {
+                    matches!(suffix, "_bucket" | "_sum" | "_count")
+                        && bound == (suffix == "_bucket")
+                }
+                "summary" => matches!(suffix, "" | "_sum" | "_count") && bound == suffix.is_empty(),
+                _ => suffix.is_empty() && !bound,
+            };
+            let mut keys = BTreeSet::new();
+            let keyed = s
+                .labels
+                .iter()
+                .chain(&s.bound)
+                .all(|(k, _)| !k.is_empty() && keys.insert(k.as_str()));
+            let reserved = s
+                .labels
+                .iter()
+                .any(|(k, _)| Some(k.as_str()) == aside(&f.kind));
+            if !holds || !keyed || reserved {
+                return false;
+            }
+        }
+    }
+    let mut blocks: BTreeMap<&str, Vec<&MetricFamily>> = BTreeMap::new();
+    for f in families {
+        blocks.entry(&f.name).or_default().push(f);
+    }
+    blocks.into_iter().all(|(name, group)| {
+        let mut series: BTreeMap<Vec<(&str, &str)>, Vec<&MetricSample>> = BTreeMap::new();
+        for s in group.iter().flat_map(|f| &f.samples) {
+            let mut key: Vec<(&str, &str)> = s
+                .labels
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            key.sort();
+            series.entry(key).or_default().push(s);
+        }
+        series.values().all(|samples| whole(name, samples))
+    })
+}
+
+/// Whether one series' samples, in the order handed, hold each role once and a whole distribution:
+/// buckets ascending, cumulative and closed by `+Inf` holding the count, quantiles ascending in
+/// `[0, 1]`.
+fn whole(name: &str, samples: &[&MetricSample]) -> bool {
+    let number = |s: &str| s.parse::<f64>().expect("a spelled number");
+    let (mut value, mut sum, mut count) = (false, false, None);
+    let (mut buckets, mut quantiles) = (Vec::new(), Vec::new());
+    for s in samples {
+        let v = number(&s.value);
+        let twice = match (&s.name[name.len()..], &s.bound) {
+            ("_bucket", Some((_, b))) => {
+                buckets.push((number(b), v));
+                false
+            }
+            (_, Some((_, q))) => {
+                quantiles.push(number(q));
+                false
+            }
+            ("_sum", None) => std::mem::replace(&mut sum, true),
+            ("_count", None) => count.replace(v).is_some(),
+            _ => std::mem::replace(&mut value, true),
+        };
+        if twice {
+            return false;
+        }
+    }
+    let ascending = |xs: &[f64]| xs.windows(2).all(|w| w[0] < w[1]);
+    let bounds: Vec<f64> = buckets.iter().map(|b| b.0).collect();
+    let values: Vec<f64> = buckets.iter().map(|b| b.1).collect();
+    buckets.iter().all(|(b, v)| !b.is_nan() && !v.is_nan())
+        && ascending(&bounds[..])
+        && values.windows(2).all(|w| w[0] <= w[1])
+        && quantiles.iter().all(|q| (0.0..=1.0).contains(q))
+        && ascending(&quantiles[..])
+        && buckets
+            .last()
+            .is_none_or(|&(b, all)| b == f64::INFINITY && count.is_none_or(|c| c == all))
+}
+
+/// The hook exposition, or `None` when it is refused.
+pub(crate) fn render_hooks_owned(families: &[MetricFamily]) -> Option<String> {
+    let families = encode(families);
+    if !valid(&families) {
+        return None;
+    }
     let mut ordered: Vec<&MetricFamily> = families.iter().collect();
     ordered.sort_by(|a, b| a.name.cmp(&b.name));
     let mut out = String::new();
-    for f in ordered {
-        write_family(&mut out, f, f.samples.iter(), false);
+    // Families sharing a name are one block: the first help, every sample as handed.
+    for group in ordered.chunk_by(|a, b| a.name == b.name) {
+        let header = group
+            .iter()
+            .copied()
+            .find(|f| f.help.is_some())
+            .unwrap_or(group[0]);
+        write_family(
+            &mut out,
+            header,
+            group.iter().flat_map(|f| &f.samples),
+            false,
+        );
     }
-    out
+    Some(out)
 }
 
-pub(crate) fn render_owned(families: &[MetricFamily]) -> String {
-    let families = encode(families, true);
+/// The host exposition, or `None` when it is refused.
+pub(crate) fn render_owned(families: &[MetricFamily]) -> Option<String> {
+    let families = encode(families);
+    if !valid(&families) {
+        return None;
+    }
     let mut out = String::new();
     let ordered = canonical_order(&families);
     let mut start = 0;
@@ -119,10 +228,10 @@ pub(crate) fn render_owned(families: &[MetricFamily]) -> String {
             .find(|f| f.help.is_some())
             .unwrap_or(first);
         let samples = group.iter().flat_map(|family| &family.samples);
-        write_family(&mut out, header, ordered_series(&first.kind, samples), true);
+        write_family(&mut out, header, ordered_series(samples), true);
         start = end;
     }
-    out
+    Some(out)
 }
 
 /// A family kind's place in the stable order: counters, then gauges, then distributions
@@ -149,25 +258,16 @@ fn canonical_order(families: &[MetricFamily]) -> Vec<&MetricFamily> {
     out
 }
 
-/// Samples from one wire family in stable series order, preserving duplicates.
+/// Samples from one wire family in stable series order (the caller's labels as written; the bound
+/// a distribution writes is not part of its series).
 fn ordered_series<'a>(
-    kind: &str,
     samples: impl Iterator<Item = &'a MetricSample>,
 ) -> impl Iterator<Item = &'a MetricSample> {
-    let mut series: std::collections::BTreeMap<Vec<(&str, &str)>, Vec<&MetricSample>> =
-        std::collections::BTreeMap::new();
-    // Only the kind that owns a label sets it aside: other kinds (and a user's own `quantile` on a
-    // histogram, `le` on a summary) key on the full label set.
-    let aside = match kind {
-        "histogram" => Some("le"),
-        "summary" => Some("quantile"),
-        _ => None,
-    };
+    let mut series: BTreeMap<Vec<(&str, &str)>, Vec<&MetricSample>> = BTreeMap::new();
     for sample in samples {
         let key = sample
             .labels
             .iter()
-            .filter(|(k, _)| Some(k.as_str()) != aside)
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         series.entry(key).or_default().push(sample);

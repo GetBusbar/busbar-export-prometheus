@@ -50,14 +50,9 @@ fn counts(snapshot: Lent<'_>) -> Result<(usize, usize, usize), Fail> {
 
 /// The sample added to `view`.
 fn sample<'a>(view: &mut Snapshot<'a>, sample: Sample<'a>) -> Result<(), Fail> {
-    let (suffix, bound) = match sample.role() {
-        Role::Value => ("", None),
-        Role::Quantile => ("", Some("quantile")),
-        Role::Bucket => ("_bucket", Some("le")),
-        Role::Sum => ("_sum", None),
-        Role::Count => ("_count", None),
-        Role::Unknown => return Err(invalid(BAD_ROLE)),
-    };
+    if sample.role() == Role::Unknown {
+        return Err(invalid(BAD_ROLE));
+    }
     for label in sample.labels() {
         let Some((key, value)) = label? else {
             return Err(invalid(UNKNOWN_IN_SAMPLE));
@@ -67,10 +62,7 @@ fn sample<'a>(view: &mut Snapshot<'a>, sample: Sample<'a>) -> Result<(), Fail> {
         }
         view.label(key, value);
     }
-    if let Some(key) = bound {
-        view.bound(key, sample.bound());
-    }
-    view.sample(suffix, sample.value())?;
+    view.sample(sample.role(), sample.value(), sample.bound());
     Ok(())
 }
 
@@ -113,5 +105,5 @@ pub(crate) fn render(scope: Scope, snapshot: Lent<'_>) -> Result<SecureVec, Fail
         }
         view.family(family.kind(), name.ok_or_else(|| invalid(NO_NAME))?, help);
     }
-    view.render(crate::MAX_OUT)
+    view.render(crate::body_limit(scope))
 }

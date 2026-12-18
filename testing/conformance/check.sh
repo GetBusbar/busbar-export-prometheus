@@ -61,7 +61,7 @@ case "$CONFORMANCE_SUITE" in
   *) exit 1 ;;
 esac
 status=fail
-if [ "$passed" -gt 0 ] && [ "$failed" -eq 0 ] && [ "${subject_rc:-0}" -eq 0 ]; then status=pass; fi
+if [ "$passed" -gt 0 ] && [ "$failed" -eq 0 ] && [ "${subject_rc:-0}" -eq 0 ] && [ "$control" = pass ] && [ "$negative" = graded-red ]; then status=pass; fi
 jq -n --arg name "$name" --arg version "$version" --arg commit "$commit" \
   --argjson passed "$passed" --argjson failed "$failed" --argjson skipped "$skipped" \
   --arg control "$control" --arg negative "$negative" '
@@ -73,4 +73,4 @@ jq -n --arg suite "$CONFORMANCE_SUITE" --arg status "$status" --arg version "$ve
   --arg standard "$name" --arg plan "$BUSBAR_CONFORMANCE_SUBJECT_TEXT" '
   {suite:$suite,status:$status,armed:true,standard:$standard,plan:$plan,spec_version:$version}' \
   > "$CONFORMANCE_OUT/verdict.json"
-test "$status" = pass && test "$control" = pass && test "$negative" = graded-red
+test "$status" = pass
