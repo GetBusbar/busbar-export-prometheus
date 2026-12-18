@@ -905,4 +905,67 @@ mod tests {
             b"# HELP b_c h\n# TYPE b_c counter\nb_c{i=\"2\"} 2\nb_c{i=\"1\"} 1\n"
         );
     }
+
+    #[test]
+    fn cross_family_suffix_collisions_and_empty_labels_and_reserved_name_are_refused() {
+        // M1: histogram `latency` `_count` collides with gauge `latency_count` with identical labels.
+        for whole in [true, false] {
+            let mut view = Snapshot::with_capacity(whole, 2, 3, 2);
+            view.label("p", b"a");
+            view.sample(Role::Bucket, 1.0, f64::INFINITY);
+            view.label("p", b"a");
+            view.sample(Role::Count, 1.0, f64::NAN);
+            view.family(FamilyKind::Histogram, b"latency", None);
+            view.label("p", b"a");
+            view.sample(Role::Value, 2.0, f64::NAN);
+            view.family(FamilyKind::Gauge, b"latency_count", None);
+            assert_eq!(
+                refused(view),
+                (super::R_INVALID, super::DUPLICATE_SERIES.to_string()),
+                "whole {whole}"
+            );
+        }
+
+        // M2: reordered labels across buckets of one series still render in ascending bucket order.
+        let mut view = Snapshot::with_capacity(true, 1, 3, 6);
+        view.label("b", b"2");
+        view.label("a", b"1");
+        view.sample(Role::Bucket, 1.0, 0.5);
+        view.label("a", b"1");
+        view.label("b", b"2");
+        view.sample(Role::Bucket, 2.0, f64::INFINITY);
+        view.label("a", b"1");
+        view.label("b", b"2");
+        view.sample(Role::Count, 2.0, f64::NAN);
+        view.family(FamilyKind::Histogram, b"lat", None);
+        let body = view.render(4096).expect("renders");
+        assert_eq!(
+            std::str::from_utf8(body.as_slice()).unwrap(),
+            "# TYPE lat histogram\n\
+             lat_bucket{b=\"2\",a=\"1\",le=\"0.5\"} 1\n\
+             lat_bucket{a=\"1\",b=\"2\",le=\"+Inf\"} 2\n\
+             lat_count{a=\"1\",b=\"2\"} 2\n\n"
+        );
+
+        // M5: empty-valued label `{room=""}` is the same series as absent `{}`.
+        let mut view = Snapshot::with_capacity(true, 1, 2, 1);
+        view.sample(Role::Value, 1.0, f64::NAN);
+        view.label("room", b"");
+        view.sample(Role::Value, 2.0, f64::NAN);
+        view.family(FamilyKind::Gauge, b"temperature", None);
+        assert_eq!(
+            refused(view),
+            (super::R_INVALID, super::DUPLICATE_SERIES.to_string())
+        );
+
+        // M6: `__name__` is reserved on all kinds.
+        let mut view = Snapshot::with_capacity(true, 1, 1, 1);
+        view.label("__name__", b"spoof");
+        view.sample(Role::Value, 1.0, f64::NAN);
+        view.family(FamilyKind::Gauge, b"g", None);
+        assert_eq!(
+            refused(view),
+            (super::R_INVALID, super::RESERVED_LABEL.to_string())
+        );
+    }
 }

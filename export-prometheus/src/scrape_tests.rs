@@ -390,6 +390,45 @@ fn snapshots_no_parser_reads_as_one_exposition_are_refused_invalid() {
             )],
             "two metric samples share one name and label set",
         ),
+        (
+            vec![family(
+                FAMILY_HISTOGRAM,
+                "h",
+                None,
+                vec![part(SAMPLE_COUNT, 1.0, f64::NAN, &[])],
+            )],
+            "a histogram's buckets are not ascending, cumulative and closed by +Inf holding its count",
+        ),
+        (
+            vec![family(
+                FAMILY_HISTOGRAM,
+                "h",
+                None,
+                vec![part(SAMPLE_BUCKET, 1.0, f64::INFINITY, &[])],
+            )],
+            "a histogram's buckets are not ascending, cumulative and closed by +Inf holding its count",
+        ),
+        (
+            vec![family(
+                FAMILY_HISTOGRAM,
+                "h",
+                None,
+                vec![
+                    part(SAMPLE_BUCKET, -1.0, f64::INFINITY, &[]),
+                    part(SAMPLE_COUNT, -1.0, f64::NAN, &[]),
+                ],
+            )],
+            "a histogram's buckets are not ascending, cumulative and closed by +Inf holding its count",
+        ),
+        (
+            vec![family(
+                FAMILY_SUMMARY,
+                "s",
+                None,
+                vec![part(SAMPLE_COUNT, 1.5, f64::NAN, &[])],
+            )],
+            "a summary's count must be a non-negative integer",
+        ),
     ];
     for (families, words) in cases {
         let expected = (R_INVALID, words.to_string());
