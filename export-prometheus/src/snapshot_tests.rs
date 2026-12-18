@@ -58,20 +58,18 @@ fn nested_records_too_short_for_their_shape_are_refused_not_a_panic() {
     // A family body shorter than its `FamilyRec`.
     let mut short_family = Reply::new();
     short_family.put(tag::M_FAMILY, &[0; 3]).unwrap();
-    assert!(
-        render(Scope::METRICS, short_family.as_bytes()).is_err(),
-        "a family body shorter than its record"
-    );
+    let err = render(Scope::METRICS, short_family.as_bytes())
+        .expect_err("a family body shorter than its record");
+    assert_eq!(err.code(), R_INVALID);
 
     // A sample body shorter than its `SampleRec`.
     let mut tail = Reply::new();
     tail.put_text(tag::M_NAME, "g").unwrap();
     tail.put(tag::M_SAMPLE, &[0; 5]).unwrap();
     for scope in [Scope::METRICS, Scope::HOOKS] {
-        assert!(
-            render(scope, family_of(&tail).as_bytes()).is_err(),
-            "a sample body shorter than its record, scope {scope:?}"
-        );
+        let err = render(scope, family_of(&tail).as_bytes())
+            .expect_err("a sample body shorter than its record");
+        assert_eq!(err.code(), R_INVALID, "scope {scope:?}");
     }
 
     // A label whose body is not a key and value pair.
@@ -89,10 +87,9 @@ fn nested_records_too_short_for_their_shape_are_refused_not_a_panic() {
     tail.put_pod_tail(tag::M_SAMPLE, &sample, labels.as_bytes())
         .unwrap();
     for scope in [Scope::METRICS, Scope::HOOKS] {
-        assert!(
-            render(scope, family_of(&tail).as_bytes()).is_err(),
-            "a label that is not a pair, scope {scope:?}"
-        );
+        let err =
+            render(scope, family_of(&tail).as_bytes()).expect_err("a label that is not a pair");
+        assert_eq!(err.code(), R_INVALID, "scope {scope:?}");
     }
 }
 
@@ -115,6 +112,28 @@ fn a_family_is_refused_invalid_for_what_it_may_not_hold_and_for_having_no_name()
             "a metric family holds a record that is not a name, help or sample".to_string()
         )
     );
+}
+
+#[test]
+fn an_empty_family_name_or_label_key_is_refused_invalid() {
+    let empty_name = records(&[family(FAMILY_GAUGE, "", None, vec![value(1.0, &[])])]);
+    for scope in [Scope::METRICS, Scope::HOOKS] {
+        let err = render(scope, empty_name.as_bytes()).expect_err("empty family name");
+        assert_eq!(err.code(), R_INVALID, "scope {scope:?}");
+        assert_eq!(err.text(), "a metric family name is empty");
+    }
+
+    let empty_label = records(&[family(
+        FAMILY_GAUGE,
+        "g",
+        None,
+        vec![value(1.0, &[("", "v")])],
+    )]);
+    for scope in [Scope::METRICS, Scope::HOOKS] {
+        let err = render(scope, empty_label.as_bytes()).expect_err("empty label key");
+        assert_eq!(err.code(), R_INVALID, "scope {scope:?}");
+        assert_eq!(err.text(), "a metric label key is empty");
+    }
 }
 
 #[test]

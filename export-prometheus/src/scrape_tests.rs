@@ -11,6 +11,7 @@ use busbar_plugin_sdk::export::{
     FAMILY_COUNTER, FAMILY_GAUGE, FAMILY_HISTOGRAM, FAMILY_SUMMARY, SAMPLE_BUCKET, SAMPLE_COUNT,
     SAMPLE_QUANTILE, SAMPLE_SUM, SAMPLE_VALUE, SCOPE_HOOKS, SCOPE_METRICS,
 };
+use busbar_plugin_sdk::typed::refused::R_INVALID;
 
 use crate::reference_render;
 use crate::testmodel::{
@@ -161,42 +162,32 @@ fn the_hooks_scope_of_every_kind_role_and_number_is_pinned() {
     );
 }
 
-/// Texts that are not UTF-8, a role its family's kind does not own, and a caller's own `le` label on a
-/// histogram: each invalid sequence reads as one U+FFFD (one `_` in a normalized name), a bucket in a
-/// gauge keeps `le` as an ordinary label of its series, and both `le` labels are written.
+/// Texts that are not UTF-8 and a role its family's kind does not own: each invalid sequence reads
+/// as one U+FFFD (one `_` in a normalized name), and a bucket in a gauge keeps `le` as an ordinary
+/// label of its series. A caller-supplied `le` on a histogram bucket collides with the bound label
+/// and is refused with `R_INVALID`.
 #[test]
 fn texts_that_are_not_utf8_and_roles_outside_their_kind_are_pinned() {
-    let families = [
-        Family {
-            kind: FAMILY_GAUGE,
-            name: b"g\xffx",
-            help: Some(b"h\xff"),
-            samples: vec![
-                Sample {
-                    role: SAMPLE_BUCKET,
-                    value: 1.0,
-                    bound: f64::NAN,
-                    labels: vec![("k", b"\xfe\"")],
-                },
-                value(2.0, &[("k", "z")]),
-            ],
-        },
-        family(
-            FAMILY_HISTOGRAM,
-            "h",
-            None,
-            vec![part(SAMPLE_BUCKET, 1.0, 1.0, &[("le", "user")])],
-        ),
-    ];
+    let families = [Family {
+        kind: FAMILY_GAUGE,
+        name: b"g\xffx",
+        help: Some(b"h\xff"),
+        samples: vec![
+            Sample {
+                role: SAMPLE_BUCKET,
+                value: 1.0,
+                bound: f64::NAN,
+                labels: vec![("k", b"\xfe\"")],
+            },
+            value(2.0, &[("k", "z")]),
+        ],
+    }];
     assert_eq!(
         scrape(SCOPE_METRICS, &families),
         "# HELP g_x h\u{fffd}\n\
          # TYPE g_x gauge\n\
          g_x{k=\"z\"} 2\n\
          g_x_bucket{k=\"\u{fffd}\\\"\",le=\"NaN\"} 1\n\
-         \n\
-         # TYPE h histogram\n\
-         h_bucket{le=\"user\",le=\"1\"} 1\n\
          \n"
     );
     assert_eq!(
@@ -204,10 +195,19 @@ fn texts_that_are_not_utf8_and_roles_outside_their_kind_are_pinned() {
         "# HELP g\u{fffd}x h\u{fffd}\n\
          # TYPE g\u{fffd}x gauge\n\
          g\u{fffd}x_bucket{k=\"\u{fffd}\\\"\",le=\"NaN\"} 1\n\
-         g\u{fffd}x{k=\"z\"} 2\n\
-         # TYPE h histogram\n\
-         h_bucket{le=\"user\",le=\"1\"} 1\n"
+         g\u{fffd}x{k=\"z\"} 2\n"
     );
+
+    let duplicate_le = [family(
+        FAMILY_HISTOGRAM,
+        "h",
+        None,
+        vec![part(SAMPLE_BUCKET, 1.0, 1.0, &[("le", "user")])],
+    )];
+    for scope in [SCOPE_METRICS, SCOPE_HOOKS] {
+        let err = render(scope, &duplicate_le).expect_err("caller le collides with bucket bound");
+        assert_eq!(err.code(), R_INVALID, "scope {scope}");
+    }
 }
 
 /// Core's encoder writes an M_HELP record for every family, empty when the family has no help. An
@@ -249,7 +249,7 @@ fn an_empty_help_is_no_help() {
 }
 
 /// Numbers and the text a Prometheus scrape reads each as: `NaN`, `+Inf`, `-Inf`, else the shortest
-/// decimal that reads back to the same number, never an exponent, however long that makes it.
+/// decimal that reads back to the same number, using scientific notation outside `[1e-8, 1e22)`.
 fn numbers() -> Vec<(f64, String)> {
     let mut table: Vec<(f64, String)> = [
         (0.0, "0"),
@@ -263,6 +263,8 @@ fn numbers() -> Vec<(f64, String)> {
         (1e21, "1000000000000000000000"),
         (1.5e-7, "0.00000015"),
         (18_446_744_073_709_551_615.0, "18446744073709552000"),
+        (1e300, "1e300"),
+        (f64::from_bits(1), "5e-324"),
         (f64::NAN, "NaN"),
         (f64::INFINITY, "+Inf"),
         (f64::NEG_INFINITY, "-Inf"),
@@ -270,11 +272,8 @@ fn numbers() -> Vec<(f64, String)> {
     .into_iter()
     .map(|(v, text)| (v, text.to_string()))
     .collect();
-    table.push((f64::MAX, format!("17976931348623157{}", "0".repeat(292))));
-    table.push((
-        f64::MIN_POSITIVE,
-        format!("0.{}22250738585072014", "0".repeat(307)),
-    ));
+    table.push((f64::MAX, "1.7976931348623157e308".to_string()));
+    table.push((f64::MIN_POSITIVE, "2.2250738585072014e-308".to_string()));
     table
 }
 
@@ -517,7 +516,6 @@ fn a_generated_sweep_renders_as_the_reference_renders_it() {
         b"z:1",
         "é".as_bytes(),
         b"c_total",
-        b"",
         b"bad\xffname",
         b"x y",
         b"x\ny",
@@ -563,6 +561,17 @@ fn a_generated_sweep_renders_as_the_reference_renders_it() {
         Some(b"bad\xffhelp"),
         Some(b""),
     ];
+    let hook_key = |s: &str| -> String {
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_control() || matches!(c, ' ' | '#' | '{' | '}' | '=' | '"' | ',') {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect()
+    };
     let numbers = numbers();
     let mut rng = Lcg(0x5eed);
     for _ in 0..800 {
@@ -572,13 +581,34 @@ fn a_generated_sweep_renders_as_the_reference_renders_it() {
                 name: rng.pick(NAMES),
                 help: rng.pick(HELPS),
                 samples: (0..rng.next(7))
-                    .map(|_| Sample {
-                        role: rng.pick(ROLES),
-                        value: numbers[rng.next(numbers.len())].0,
-                        bound: numbers[rng.next(numbers.len())].0,
-                        labels: (0..rng.next(4))
-                            .map(|_| (rng.pick(KEYS), rng.pick(VALUES)))
-                            .collect(),
+                    .map(|_| {
+                        let role = rng.pick(ROLES);
+                        let bound_key = match role {
+                            SAMPLE_BUCKET => Some("le"),
+                            SAMPLE_QUANTILE => Some("quantile"),
+                            _ => None,
+                        };
+                        let mut labels = Vec::new();
+                        let mut metrics_seen: Vec<String> =
+                            bound_key.into_iter().map(str::to_string).collect();
+                        let mut hooks_seen = metrics_seen.clone();
+                        for _ in 0..rng.next(4) {
+                            let key = rng.pick(KEYS);
+                            let mk = crate::encoding_tests::sanitized(key, false);
+                            let hk = hook_key(key);
+                            if metrics_seen.contains(&mk) || hooks_seen.contains(&hk) {
+                                continue;
+                            }
+                            metrics_seen.push(mk);
+                            hooks_seen.push(hk);
+                            labels.push((key, rng.pick(VALUES)));
+                        }
+                        Sample {
+                            role,
+                            value: numbers[rng.next(numbers.len())].0,
+                            bound: numbers[rng.next(numbers.len())].0,
+                            labels,
+                        }
                     })
                     .collect(),
             })
@@ -1119,4 +1149,41 @@ fn hook_identifiers_sanitize_injection_delimiters_and_controls() {
          a_b_c_d_e_f_g_h_i__{k__x__=\"v\"} 1\n",
         "control bytes and Prometheus delimiters in hook names/label keys must be rewritten to '_'"
     );
+}
+
+#[test]
+fn duplicate_normalized_label_keys_and_bound_collisions_are_refused() {
+    let metrics_collide = [family(
+        FAMILY_GAUGE,
+        "m",
+        None,
+        vec![value(1.0, &[("a.b", "1"), ("a_b", "2")])],
+    )];
+    let err =
+        render(SCOPE_METRICS, &metrics_collide).expect_err("normalized collision on /metrics");
+    assert_eq!(err.code(), R_INVALID);
+    // On /metrics/hooks, `a.b` and `a_b` stay distinct and are valid.
+    assert!(render(SCOPE_HOOKS, &metrics_collide).is_ok());
+
+    let hooks_collide = [family(
+        FAMILY_GAUGE,
+        "m",
+        None,
+        vec![value(1.0, &[("k\n", "1"), ("k ", "2")])],
+    )];
+    for scope in [SCOPE_METRICS, SCOPE_HOOKS] {
+        let err = render(scope, &hooks_collide).expect_err("normalized collision");
+        assert_eq!(err.code(), R_INVALID, "scope {scope}");
+    }
+
+    let summary_quantile_collide = [family(
+        FAMILY_SUMMARY,
+        "s",
+        None,
+        vec![part(SAMPLE_QUANTILE, 1.0, 0.5, &[("quantile", "caller")])],
+    )];
+    for scope in [SCOPE_METRICS, SCOPE_HOOKS] {
+        let err = render(scope, &summary_quantile_collide).expect_err("caller quantile collides");
+        assert_eq!(err.code(), R_INVALID, "scope {scope}");
+    }
 }
