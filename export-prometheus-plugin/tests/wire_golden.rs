@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The plugin's wire, byte for byte: the golden transcript (`wire_golden.txt`) of every crossing core makes into this
-//! image (describe, check, open, every render of both scopes over typical, edge and malformed snapshots, every
-//! refusal) was recorded from the image before its port to the typed interface, and the image must answer exactly it.
-//! A changed byte fails here with the transcript.
+//! `wire_golden.txt` pins the plugin's answers byte for byte, including both render scopes and
+//! refusals for malformed snapshots and settings. A changed byte fails here with the transcript.
 
 mod golden;
 
@@ -79,6 +77,7 @@ fn typical() -> Vec<u8> {
             .collect();
         sample(role, value, bound, &labels)
     };
+    let keyed = |value, key: &[u8]| labelled(SAMPLE_VALUE, value, f64::NAN, vec![l("k", key)]);
     join(&[
         family(
             FAMILY_COUNTER,
@@ -133,13 +132,13 @@ fn typical() -> Vec<u8> {
             99,
             &[
                 &name(b"odd name:with.colon"),
-                &labelled(SAMPLE_VALUE, 1e300, f64::NAN, vec![l("k", b"v")]),
+                &keyed(1e300, b"v"),
                 &labelled(SAMPLE_VALUE, f64::NAN, f64::NAN, vec![]),
-                &labelled(SAMPLE_VALUE, f64::INFINITY, f64::NAN, vec![]),
-                &labelled(SAMPLE_VALUE, f64::NEG_INFINITY, f64::NAN, vec![]),
-                &labelled(SAMPLE_VALUE, -0.0, f64::NAN, vec![]),
-                &labelled(SAMPLE_VALUE, 9_007_199_254_740_993.0, f64::NAN, vec![]),
-                &labelled(SAMPLE_VALUE, 0.1, f64::NAN, vec![]),
+                &keyed(f64::INFINITY, b"1"),
+                &keyed(f64::NEG_INFINITY, b"2"),
+                &keyed(-0.0, b"3"),
+                &keyed(9_007_199_254_740_993.0, b"4"),
+                &keyed(0.1, b"5"),
             ],
         ),
     ])
@@ -165,7 +164,7 @@ fn not_utf8() -> Vec<u8> {
     )])
 }
 
-/// Two families that normalize to one wire name, series out of order, an empty help.
+/// A counter and a gauge claim the same normalized name, so both scopes must refuse the snapshot.
 fn collide() -> Vec<u8> {
     let s = |v, key: &'static str, val: &'static [u8]| {
         sample(SAMPLE_VALUE, v, f64::NAN, &[(tag::M_LABEL, key, val)])
@@ -296,4 +295,60 @@ fn the_wire_is_the_recorded_golden() {
         wire == std::hint::black_box(include_str!("wire_golden.txt")),
         "the wire moved; this image answers:\n<<<GOLDEN\n{wire}GOLDEN>>>"
     );
+}
+
+/// The largest body each scope's answer holds renders; one byte more fails `F_LIMIT` before anything is
+/// written. The answer's framing (the content type record, two record heads) counts against its 16 MiB.
+#[test]
+fn a_body_at_the_framed_answer_limit_renders_and_one_byte_more_fails_f_limit() {
+    let plugin = &busbar_export_prometheus_plugin::PLUGIN;
+    let too_large: String = b"the rendered snapshot exceeds the export answer limit"
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    // `# TYPE g gauge\n` and `g{k="` `"} 1\n` around the value; `/metrics` closes with a blank line.
+    for (scope, body_limit, around) in [
+        (SCOPE_METRICS, 16_777_168usize, 26),
+        (SCOPE_HOOKS, 16_777_160, 25),
+    ] {
+        for over in [0, 1] {
+            // Each escaped quote adds one output byte, leaving room for the input record headers.
+            const QUOTES: usize = 128;
+            let mut value = vec![b'v'; body_limit - around + over - QUOTES];
+            value[..QUOTES].fill(b'"');
+            let snapshot = join(&[family(
+                FAMILY_GAUGE,
+                &[
+                    &name(b"g"),
+                    &sample(
+                        SAMPLE_VALUE,
+                        1.0,
+                        f64::NAN,
+                        &[(tag::M_LABEL, "k", value.as_slice())],
+                    ),
+                ],
+            )]);
+            let wire = golden::export(
+                plugin,
+                br#"{"buffer_seconds":60}"#,
+                &[],
+                &[(scope, &snapshot)],
+                &[],
+                |_| Vec::new(),
+            );
+            let render = wire
+                .lines()
+                .find(|line| line.starts_with("render.0 "))
+                .expect("a render crossing");
+            let head = &render[..render.len().min(96)];
+            if over == 0 {
+                assert!(render.starts_with("render.0 0 "), "scope {scope}: {head}");
+            } else {
+                assert!(
+                    !render.starts_with("render.0 0 ") && render.contains(&too_large),
+                    "scope {scope}, one byte over: {head}"
+                );
+            }
+        }
+    }
 }

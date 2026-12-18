@@ -129,24 +129,23 @@ fn the_metrics_scope_of_every_kind_role_and_number_is_pinned() {
 fn the_hooks_scope_of_every_kind_role_and_number_is_pinned() {
     assert_eq!(
         scrape(SCOPE_HOOKS, &every_kind()),
-        "# HELP lat.seconds Latency\\nin seconds\n\
-         # TYPE lat.seconds histogram\n\
-         lat.seconds_bucket{pool=\"b\",le=\"0.5\"} 1\n\
-         lat.seconds_bucket{pool=\"b\",le=\"+Inf\"} 3\n\
-         lat.seconds_sum{pool=\"b\"} 1.5\n\
-         lat.seconds_count{pool=\"b\"} 3\n\
-         lat.seconds_bucket{pool=\"a\",le=\"0.5\"} 0\n\
-         lat.seconds_bucket{pool=\"a\",le=\"+Inf\"} 2\n\
-         lat.seconds_sum{pool=\"a\"} 0.25\n\
-         lat.seconds_count{pool=\"a\"} 2\n\
+        "# HELP lat_seconds Latency\\nin seconds\n\
+         # TYPE lat_seconds histogram\n\
+         lat_seconds_bucket{pool=\"b\",le=\"0.5\"} 1\n\
+         lat_seconds_bucket{pool=\"b\",le=\"+Inf\"} 3\n\
+         lat_seconds_sum{pool=\"b\"} 1.5\n\
+         lat_seconds_count{pool=\"b\"} 3\n\
+         lat_seconds_bucket{pool=\"a\",le=\"0.5\"} 0\n\
+         lat_seconds_bucket{pool=\"a\",le=\"+Inf\"} 2\n\
+         lat_seconds_sum{pool=\"a\"} 0.25\n\
+         lat_seconds_count{pool=\"a\"} 2\n\
          # TYPE odd untyped\n\
-         odd{9k=\"v\"} 0.1\n\
-         # HELP requests-total second\n\
-         # TYPE requests-total counter\n\
-         requests-total{code=\"404\"} 2\n\
+         odd{_k=\"v\"} 0.1\n\
+         # HELP requests_total second\n\
          # TYPE requests_total counter\n\
          requests_total{code=\"500\"} 7\n\
          requests_total{code=\"200\"} 1000000000000000000000\n\
+         requests_total{code=\"404\"} 2\n\
          # TYPE rt summary\n\
          rt{quantile=\"0.5\"} 0.25\n\
          rt{quantile=\"0.99\"} 0.75\n\
@@ -157,24 +156,22 @@ fn the_hooks_scope_of_every_kind_role_and_number_is_pinned() {
          temp{room=\"a\\\"b\\\\c\\nd\"} NaN\n\
          temp{room=\"x\"} -Inf\n\
          temp{room=\"m\"} +Inf\n\
-         # TYPE up.time untyped\n\
-         up.time -0\n"
+         # TYPE up_time untyped\n\
+         up_time -0\n"
     );
 }
 
-/// Texts that are not UTF-8 and a role its family's kind does not own: each invalid sequence reads
-/// as one U+FFFD (one `_` in a normalized name), and a bucket in a gauge keeps `le` as an ordinary
-/// label of its series. A caller-supplied `le` on a histogram bucket collides with the bound label
-/// and is refused with `R_INVALID`.
+/// Texts that are not UTF-8: each invalid sequence reads as one U+FFFD in a help or label value, and
+/// as one `_` in a name, in both scopes.
 #[test]
-fn texts_that_are_not_utf8_and_roles_outside_their_kind_are_pinned() {
+fn texts_that_are_not_utf8_are_pinned() {
     let families = [Family {
         kind: FAMILY_GAUGE,
         name: b"g\xffx",
         help: Some(b"h\xff"),
         samples: vec![
             Sample {
-                role: SAMPLE_BUCKET,
+                role: SAMPLE_VALUE,
                 value: 1.0,
                 bound: f64::NAN,
                 labels: vec![("k", b"\xfe\"")],
@@ -187,26 +184,216 @@ fn texts_that_are_not_utf8_and_roles_outside_their_kind_are_pinned() {
         "# HELP g_x h\u{fffd}\n\
          # TYPE g_x gauge\n\
          g_x{k=\"z\"} 2\n\
-         g_x_bucket{k=\"\u{fffd}\\\"\",le=\"NaN\"} 1\n\
+         g_x{k=\"\u{fffd}\\\"\"} 1\n\
          \n"
     );
     assert_eq!(
         scrape(SCOPE_HOOKS, &families),
-        "# HELP g\u{fffd}x h\u{fffd}\n\
-         # TYPE g\u{fffd}x gauge\n\
-         g\u{fffd}x_bucket{k=\"\u{fffd}\\\"\",le=\"NaN\"} 1\n\
-         g\u{fffd}x{k=\"z\"} 2\n"
+        "# HELP g_x h\u{fffd}\n\
+         # TYPE g_x gauge\n\
+         g_x{k=\"\u{fffd}\\\"\"} 1\n\
+         g_x{k=\"z\"} 2\n"
     );
+}
 
-    let duplicate_le = [family(
-        FAMILY_HISTOGRAM,
-        "h",
-        None,
-        vec![part(SAMPLE_BUCKET, 1.0, 1.0, &[("le", "user")])],
-    )];
-    for scope in [SCOPE_METRICS, SCOPE_HOOKS] {
-        let err = render(scope, &duplicate_le).expect_err("caller le collides with bucket bound");
-        assert_eq!(err.code(), R_INVALID, "scope {scope}");
+/// The refusal of `families` in both scopes: its code and words.
+fn refused(families: &[Family<'_>]) -> [(u32, String); 2] {
+    [SCOPE_METRICS, SCOPE_HOOKS].map(|scope| {
+        let Err(fail) = render(scope, families) else {
+            panic!("scope {scope} rendered")
+        };
+        (fail.code(), fail.text().to_string())
+    })
+}
+
+/// A snapshot no Prometheus parser reads as one exposition is refused `R_INVALID` in both scopes,
+/// naming what is wrong: a role outside its kind, the label a kind writes itself handed by the
+/// caller, label keys or names that are empty or collide once normalized, a name two kinds claim,
+/// one series twice (whatever the label order), and distributions that are not whole.
+#[test]
+fn snapshots_no_parser_reads_as_one_exposition_are_refused_invalid() {
+    let cases: Vec<(Vec<Family<'_>>, &str)> = vec![
+        (
+            vec![family(
+                FAMILY_GAUGE,
+                "g",
+                None,
+                vec![part(SAMPLE_BUCKET, 1.0, f64::INFINITY, &[])],
+            )],
+            "a metric sample has a role its family's kind does not hold",
+        ),
+        (
+            vec![family(FAMILY_HISTOGRAM, "h", None, vec![value(1.0, &[])])],
+            "a metric sample has a role its family's kind does not hold",
+        ),
+        (
+            vec![family(
+                FAMILY_HISTOGRAM,
+                "h",
+                None,
+                vec![part(SAMPLE_BUCKET, 1.0, f64::INFINITY, &[("le", "user")])],
+            )],
+            "a metric sample carries the label its family's kind writes itself",
+        ),
+        (
+            vec![family(
+                FAMILY_SUMMARY,
+                "s",
+                None,
+                vec![part(SAMPLE_COUNT, 1.0, f64::NAN, &[("quantile", "user")])],
+            )],
+            "a metric sample carries the label its family's kind writes itself",
+        ),
+        (
+            vec![family(
+                FAMILY_GAUGE,
+                "g",
+                None,
+                vec![value(1.0, &[("a.b", "1"), ("a_b", "2")])],
+            )],
+            "a metric sample has two labels of one name",
+        ),
+        (
+            vec![family(
+                FAMILY_GAUGE,
+                "g",
+                None,
+                vec![value(1.0, &[("", "1")])],
+            )],
+            "a metric label key is empty",
+        ),
+        (
+            vec![family(FAMILY_GAUGE, "", None, vec![value(1.0, &[])])],
+            "a metric family name is empty",
+        ),
+        (
+            vec![
+                family(FAMILY_COUNTER, "a.b", None, vec![value(1.0, &[])]),
+                family(FAMILY_GAUGE, "a_b", None, vec![value(2.0, &[])]),
+            ],
+            "metric families of different kinds share one name",
+        ),
+        (
+            vec![
+                family(FAMILY_HISTOGRAM, "d", None, vec![]),
+                family(FAMILY_SUMMARY, "d", None, vec![]),
+            ],
+            "metric families of different kinds share one name",
+        ),
+        (
+            vec![
+                family(FAMILY_COUNTER, "a.b", None, vec![value(1.0, &[("x", "1")])]),
+                family(FAMILY_COUNTER, "a-b", None, vec![value(3.0, &[("x", "1")])]),
+            ],
+            "two metric samples share one name and label set",
+        ),
+        (
+            vec![family(
+                FAMILY_GAUGE,
+                "g",
+                None,
+                vec![
+                    value(1.0, &[("a", "1"), ("b", "2")]),
+                    value(2.0, &[("b", "2"), ("a", "1")]),
+                ],
+            )],
+            "two metric samples share one name and label set",
+        ),
+        (
+            vec![family(
+                FAMILY_HISTOGRAM,
+                "h",
+                None,
+                vec![
+                    part(SAMPLE_BUCKET, 1.0, 1.0, &[]),
+                    part(SAMPLE_BUCKET, 2.0, 0.5, &[]),
+                    part(SAMPLE_BUCKET, 3.0, f64::INFINITY, &[]),
+                ],
+            )],
+            "a histogram's buckets are not ascending, cumulative and closed by +Inf holding its count",
+        ),
+        (
+            vec![family(
+                FAMILY_HISTOGRAM,
+                "h",
+                None,
+                vec![
+                    part(SAMPLE_BUCKET, 2.0, 0.5, &[]),
+                    part(SAMPLE_BUCKET, 1.0, f64::INFINITY, &[]),
+                ],
+            )],
+            "a histogram's buckets are not ascending, cumulative and closed by +Inf holding its count",
+        ),
+        (
+            vec![family(
+                FAMILY_HISTOGRAM,
+                "h",
+                None,
+                vec![part(SAMPLE_BUCKET, 1.0, 1.0, &[])],
+            )],
+            "a histogram's buckets are not ascending, cumulative and closed by +Inf holding its count",
+        ),
+        (
+            vec![family(
+                FAMILY_HISTOGRAM,
+                "h",
+                None,
+                vec![
+                    part(SAMPLE_BUCKET, 3.0, f64::INFINITY, &[]),
+                    part(SAMPLE_COUNT, 4.0, f64::NAN, &[]),
+                ],
+            )],
+            "a histogram's buckets are not ascending, cumulative and closed by +Inf holding its count",
+        ),
+        (
+            vec![family(
+                FAMILY_HISTOGRAM,
+                "h",
+                None,
+                vec![
+                    part(SAMPLE_BUCKET, 1.0, f64::INFINITY, &[]),
+                    part(SAMPLE_BUCKET, 1.0, f64::INFINITY, &[]),
+                ],
+            )],
+            "two metric samples share one name and label set",
+        ),
+        (
+            vec![family(
+                FAMILY_SUMMARY,
+                "s",
+                None,
+                vec![part(SAMPLE_QUANTILE, 1.0, 1.5, &[])],
+            )],
+            "a summary's quantiles are not ascending between 0 and 1",
+        ),
+        (
+            vec![family(
+                FAMILY_SUMMARY,
+                "s",
+                None,
+                vec![
+                    part(SAMPLE_QUANTILE, 1.0, 0.9, &[]),
+                    part(SAMPLE_QUANTILE, 1.0, 0.5, &[]),
+                ],
+            )],
+            "a summary's quantiles are not ascending between 0 and 1",
+        ),
+        (
+            vec![family(
+                FAMILY_SUMMARY,
+                "s",
+                None,
+                vec![
+                    part(SAMPLE_SUM, 1.0, f64::NAN, &[]),
+                    part(SAMPLE_SUM, 2.0, f64::NAN, &[]),
+                ],
+            )],
+            "two metric samples share one name and label set",
+        ),
+    ];
+    for (families, words) in cases {
+        let expected = (R_INVALID, words.to_string());
+        assert_eq!(refused(&families), [expected.clone(), expected], "{words}");
     }
 }
 
@@ -238,11 +425,10 @@ fn an_empty_help_is_no_help() {
     );
     assert_eq!(
         scrape(SCOPE_HOOKS, &families),
-        "# HELP a-b second\n\
-         # TYPE a-b counter\n\
-         a-b{x=\"1\"} 2\n\
-         # TYPE a.b counter\n\
-         a.b 1\n\
+        "# HELP a_b second\n\
+         # TYPE a_b counter\n\
+         a_b 1\n\
+         a_b{x=\"1\"} 2\n\
          # TYPE g gauge\n\
          g 1\n"
     );
@@ -280,15 +466,20 @@ fn numbers() -> Vec<(f64, String)> {
 #[test]
 fn every_number_is_spelled_as_a_scrape_reads_it() {
     for (v, text) in numbers() {
+        let (bound, quantile) = if (0.0..=1.0).contains(&v) {
+            (v, text.as_str())
+        } else {
+            (0.5, "0.5")
+        };
         let families = [family(
             FAMILY_SUMMARY,
             "n",
             None,
-            vec![part(SAMPLE_QUANTILE, v, v, &[])],
+            vec![part(SAMPLE_QUANTILE, v, bound, &[])],
         )];
         assert_eq!(
             scrape(SCOPE_HOOKS, &families),
-            format!("# TYPE n summary\nn{{quantile=\"{text}\"}} {text}\n"),
+            format!("# TYPE n summary\nn{{quantile=\"{quantile}\"}} {text}\n"),
             "{v:?}"
         );
     }
@@ -300,7 +491,7 @@ fn lossy(bytes: &[u8]) -> String {
 }
 
 /// `families` as the reference renderer reads a snapshot: every text copied, each sample named by its
-/// family and role, its bound a label, every number spelled from `numbers`.
+/// family and role, its bound separate from caller labels, every number spelled from `numbers`.
 fn declared(families: &[Family<'_>], numbers: &[(f64, String)]) -> Vec<MetricFamily> {
     let spelled = |v: f64| {
         let found = numbers.iter().find(|(n, _)| n.to_bits() == v.to_bits());
@@ -336,8 +527,8 @@ fn declared(families: &[Family<'_>], numbers: &[(f64, String)]) -> Vec<MetricFam
                             .labels
                             .iter()
                             .map(|(k, v)| ((*k).to_string(), lossy(v)))
-                            .chain(bound.map(|key| (key.to_string(), spelled(s.bound))))
                             .collect(),
+                        bound: bound.map(|key| (key.to_string(), spelled(s.bound))),
                         value: spelled(s.value),
                     }
                 })
@@ -346,24 +537,27 @@ fn declared(families: &[Family<'_>], numbers: &[(f64, String)]) -> Vec<MetricFam
         .collect()
 }
 
-/// Both expositions of `families` equal the reference renderer's, each rendered into a buffer of
-/// exactly its own size.
+/// Both scopes agree with the reference on refusals and render accepted snapshots into buffers
+/// of exactly the expected size.
 fn same(families: &[Family<'_>], numbers: &[(f64, String)]) {
     let model = declared(families, numbers);
     for (scope, reference) in [
         (SCOPE_METRICS, reference_render::render_owned(&model)),
         (SCOPE_HOOKS, reference_render::render_hooks_owned(&model)),
     ] {
-        let body = render(scope, families).expect("renders");
+        let result = render(scope, families);
+        let actual = result.as_ref().map(|body| {
+            assert_eq!(
+                body.capacity(),
+                body.len(),
+                "scope {scope} not exactly sized"
+            );
+            std::str::from_utf8(body.as_slice()).expect("the exposition is text")
+        });
         assert_eq!(
-            std::str::from_utf8(body.as_slice()).expect("the exposition is text"),
-            &*reference,
+            actual.map_err(|fail| fail.code()),
+            reference.as_deref().ok_or(R_INVALID),
             "scope {scope} differs for {model:?}"
-        );
-        assert_eq!(
-            body.capacity(),
-            body.len(),
-            "scope {scope} not exactly sized"
         );
     }
 }
@@ -394,8 +588,7 @@ fn edge_cases_render_as_the_reference_renders_them() {
         ],
         &numbers,
     );
-    // Distinct raw names that normalize to one wire name share a header and a series order. Equal
-    // series keep their encounter order, as do equal names in the hook exposition.
+    // Distinct raw names that normalize to one wire name share a header and a series order.
     same(
         &[
             family(FAMILY_COUNTER, "a.b", None, vec![value(1.0, &[("x", "2")])]),
@@ -403,17 +596,17 @@ fn edge_cases_render_as_the_reference_renders_them() {
                 FAMILY_COUNTER,
                 "a-b",
                 Some("second"),
-                vec![value(-2.0, &[("x", "1")]), value(0.1, &[("x", "2")])],
+                vec![value(-2.0, &[("x", "1")]), value(0.1, &[("x", "3")])],
             ),
             family(
                 FAMILY_COUNTER,
                 "a-b",
                 Some("third"),
-                vec![value(0.99, &[("x", "2")])],
+                vec![value(0.99, &[("x", "4")])],
             ),
             family(
                 FAMILY_GAUGE,
-                "a_b",
+                "other",
                 Some("other kind"),
                 vec![value(0.5, &[])],
             ),
@@ -421,7 +614,7 @@ fn edge_cases_render_as_the_reference_renders_them() {
         &numbers,
     );
     // A histogram's `le` and a summary's `quantile` are set aside from the series; a caller's own
-    // `quantile` on a histogram is not; duplicates and equal series keep the order handed.
+    // `quantile` on a histogram is not. Samples of each series keep the order handed.
     same(
         &[
             family(
@@ -429,12 +622,11 @@ fn edge_cases_render_as_the_reference_renders_them() {
                 "h",
                 Some("h"),
                 vec![
-                    part(SAMPLE_BUCKET, 1.0, 1.0, &[("p", "b")]),
-                    part(SAMPLE_BUCKET, -2.0, f64::INFINITY, &[("p", "a")]),
+                    part(SAMPLE_BUCKET, 1.0, f64::INFINITY, &[("p", "b")]),
                     part(SAMPLE_BUCKET, 0.5, 1.0, &[("p", "a")]),
+                    part(SAMPLE_BUCKET, 0.99, f64::INFINITY, &[("quantile", "z")]),
+                    part(SAMPLE_BUCKET, 1e21, f64::INFINITY, &[("p", "a")]),
                     part(SAMPLE_SUM, 0.1, f64::NAN, &[("p", "a")]),
-                    part(SAMPLE_BUCKET, 0.99, 1.0, &[("quantile", "z")]),
-                    part(SAMPLE_BUCKET, 1e21, 1.0, &[("p", "a")]),
                 ],
             ),
             family(
@@ -473,16 +665,21 @@ fn edge_cases_render_as_the_reference_renders_them() {
     );
 }
 
-/// More families tie on rank than a small-slice sort orders by insertion: in the host exposition
-/// the block's help is the first family's, in the hook exposition each family's block follows the
-/// last, both in the order handed.
+/// Both scopes take the first help when many families tie on rank. Hooks also keep sample order.
 #[test]
 fn many_families_tying_on_rank_keep_the_order_handed() {
     let helps: Vec<String> = (0..24).map(|i| format!("help {i}")).collect();
     let families: Vec<Family<'_>> = helps
         .iter()
         .map(String::as_str)
-        .map(|help| family(FAMILY_COUNTER, "t", Some(help), vec![value(1.0, &[])]))
+        .map(|help| {
+            family(
+                FAMILY_COUNTER,
+                "t",
+                Some(help),
+                vec![value(1.0, &[("id", help)])],
+            )
+        })
         .collect();
     same(&families, &numbers());
 }
@@ -516,6 +713,7 @@ fn a_generated_sweep_renders_as_the_reference_renders_it() {
         b"z:1",
         "é".as_bytes(),
         b"c_total",
+        b"",
         b"bad\xffname",
         b"x y",
         b"x\ny",
@@ -561,17 +759,6 @@ fn a_generated_sweep_renders_as_the_reference_renders_it() {
         Some(b"bad\xffhelp"),
         Some(b""),
     ];
-    let hook_key = |s: &str| -> String {
-        s.chars()
-            .map(|c| {
-                if c.is_ascii_control() || matches!(c, ' ' | '#' | '{' | '}' | '=' | '"' | ',') {
-                    '_'
-                } else {
-                    c
-                }
-            })
-            .collect()
-    };
     let numbers = numbers();
     let mut rng = Lcg(0x5eed);
     for _ in 0..800 {
@@ -581,34 +768,13 @@ fn a_generated_sweep_renders_as_the_reference_renders_it() {
                 name: rng.pick(NAMES),
                 help: rng.pick(HELPS),
                 samples: (0..rng.next(7))
-                    .map(|_| {
-                        let role = rng.pick(ROLES);
-                        let bound_key = match role {
-                            SAMPLE_BUCKET => Some("le"),
-                            SAMPLE_QUANTILE => Some("quantile"),
-                            _ => None,
-                        };
-                        let mut labels = Vec::new();
-                        let mut metrics_seen: Vec<String> =
-                            bound_key.into_iter().map(str::to_string).collect();
-                        let mut hooks_seen = metrics_seen.clone();
-                        for _ in 0..rng.next(4) {
-                            let key = rng.pick(KEYS);
-                            let mk = crate::encoding_tests::sanitized(key, false);
-                            let hk = hook_key(key);
-                            if metrics_seen.contains(&mk) || hooks_seen.contains(&hk) {
-                                continue;
-                            }
-                            metrics_seen.push(mk);
-                            hooks_seen.push(hk);
-                            labels.push((key, rng.pick(VALUES)));
-                        }
-                        Sample {
-                            role,
-                            value: numbers[rng.next(numbers.len())].0,
-                            bound: numbers[rng.next(numbers.len())].0,
-                            labels,
-                        }
+                    .map(|_| Sample {
+                        role: rng.pick(ROLES),
+                        value: numbers[rng.next(numbers.len())].0,
+                        bound: numbers[rng.next(numbers.len())].0,
+                        labels: (0..rng.next(4))
+                            .map(|_| (rng.pick(KEYS), rng.pick(VALUES)))
+                            .collect(),
                     })
                     .collect(),
             })
@@ -784,7 +950,7 @@ fn a_gauge_renders_between_the_counters_and_the_histograms_whatever_its_name() {
             FAMILY_SUMMARY,
             "busbar_zz_seconds",
             None,
-            vec![value(1.0, &[])],
+            vec![part(SAMPLE_QUANTILE, 1.0, 0.5, &[])],
         ),
         family(
             FAMILY_HISTOGRAM,
@@ -818,20 +984,23 @@ fn a_gauge_renders_between_the_counters_and_the_histograms_whatever_its_name() {
 /// they identify distinct series, ordered by their labels whatever order the recorder handed them in.
 #[test]
 fn distribution_label_names_remain_ordinary_labels_on_other_families() {
-    for (kind, label) in [
-        (FAMILY_COUNTER, "le"),
-        (FAMILY_GAUGE, "le"),
-        (FAMILY_GAUGE, "quantile"),
-        (UNTYPED, "le"),
-        (FAMILY_HISTOGRAM, "quantile"),
-        (FAMILY_SUMMARY, "le"),
+    for (kind, role, label) in [
+        (FAMILY_COUNTER, SAMPLE_VALUE, "le"),
+        (FAMILY_GAUGE, SAMPLE_VALUE, "le"),
+        (FAMILY_GAUGE, SAMPLE_VALUE, "quantile"),
+        (UNTYPED, SAMPLE_VALUE, "le"),
+        (FAMILY_HISTOGRAM, SAMPLE_COUNT, "quantile"),
+        (FAMILY_SUMMARY, SAMPLE_COUNT, "le"),
     ] {
         let fam = |order: [&'static str; 2]| {
             family(
                 kind,
                 "m",
                 None,
-                order.iter().map(|v| value(1.0, &[(label, *v)])).collect(),
+                order
+                    .into_iter()
+                    .map(|v| part(role, 1.0, f64::NAN, &[(label, v)]))
+                    .collect(),
             )
         };
         let first = scrape(SCOPE_METRICS, &[fam(["z", "a"])]);
@@ -1078,7 +1247,7 @@ fn hook_labels_are_written_once_as_handed() {
                     SAMPLE_COUNT,
                     3.0,
                     f64::NAN,
-                    &[("hook", "compress"), ("le", "oops"), ("quantile", "0.5")],
+                    &[("hook", "compress"), ("quantile", "0.5")],
                 ),
             ],
         ),
@@ -1097,7 +1266,7 @@ fn hook_labels_are_written_once_as_handed() {
         "# TYPE chars_saved_total histogram\n\
          chars_saved_total_bucket{hook=\"compress\",quantile=\"0.5\",le=\"1\"} 1\n\
          chars_saved_total_bucket{hook=\"compress\",quantile=\"0.5\",le=\"+Inf\"} 3\n\
-         chars_saved_total_count{hook=\"compress\",le=\"oops\",quantile=\"0.5\"} 3\n\
+         chars_saved_total_count{hook=\"compress\",quantile=\"0.5\"} 3\n\
          # TYPE latency_seconds untyped\n\
          latency_seconds{hook=\"compress\",le=\"oops\",quantile=\"0.5\"} 2\n",
         "each label is written once, in the order the host handed it"
@@ -1116,7 +1285,7 @@ fn histogram_bound_cache_eviction_and_hash_collisions_preserve_exact_output() {
     let series_samples = |pool: &'static str, count: f64| {
         let labels: &[(&str, &str)] = &[("pool", pool)];
         let mut samples: Vec<Sample<'static>> = (1..=24)
-            .map(|i| part(SAMPLE_BUCKET, i as f64, i as f64, labels))
+            .map(|i| part(SAMPLE_BUCKET, count.min(i as f64), i as f64, labels))
             .collect();
         samples.push(part(SAMPLE_BUCKET, count, f64::INFINITY, labels));
         samples.push(part(SAMPLE_SUM, 12.0, f64::NAN, labels));
@@ -1149,41 +1318,4 @@ fn hook_identifiers_sanitize_injection_delimiters_and_controls() {
          a_b_c_d_e_f_g_h_i__{k__x__=\"v\"} 1\n",
         "control bytes and Prometheus delimiters in hook names/label keys must be rewritten to '_'"
     );
-}
-
-#[test]
-fn duplicate_normalized_label_keys_and_bound_collisions_are_refused() {
-    let metrics_collide = [family(
-        FAMILY_GAUGE,
-        "m",
-        None,
-        vec![value(1.0, &[("a.b", "1"), ("a_b", "2")])],
-    )];
-    let err =
-        render(SCOPE_METRICS, &metrics_collide).expect_err("normalized collision on /metrics");
-    assert_eq!(err.code(), R_INVALID);
-    // On /metrics/hooks, `a.b` and `a_b` stay distinct and are valid.
-    assert!(render(SCOPE_HOOKS, &metrics_collide).is_ok());
-
-    let hooks_collide = [family(
-        FAMILY_GAUGE,
-        "m",
-        None,
-        vec![value(1.0, &[("k\n", "1"), ("k ", "2")])],
-    )];
-    for scope in [SCOPE_METRICS, SCOPE_HOOKS] {
-        let err = render(scope, &hooks_collide).expect_err("normalized collision");
-        assert_eq!(err.code(), R_INVALID, "scope {scope}");
-    }
-
-    let summary_quantile_collide = [family(
-        FAMILY_SUMMARY,
-        "s",
-        None,
-        vec![part(SAMPLE_QUANTILE, 1.0, 0.5, &[("quantile", "caller")])],
-    )];
-    for scope in [SCOPE_METRICS, SCOPE_HOOKS] {
-        let err = render(scope, &summary_quantile_collide).expect_err("caller quantile collides");
-        assert_eq!(err.code(), R_INVALID, "scope {scope}");
-    }
 }

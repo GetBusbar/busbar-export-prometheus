@@ -3,13 +3,16 @@
 
 //! The tests' own text model of a snapshot: one owned family per `# TYPE` block, every sample name and
 //! value as the exposition spells it. The reference renderer (`reference_render`, the copy-everything
-//! renderer the borrowed-view engine replaced) and the engine's tests are written over it; `snapshot`
-//! (the records core builds) is what reaches the engine in production.
+//! renderer the borrowed-view engine replaced) and the engine's tests are written over it, and every
+//! rendering of it goes through the records core builds (`records`) and the plugin's `snapshot`.
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MetricSample {
     pub name: String,
+    /// The labels handed.
     pub labels: Vec<(String, String)>,
+    /// The label its role writes after them: a bucket's `le`, a quantile's `quantile`.
+    pub bound: Option<(String, String)>,
     pub value: String,
 }
 
@@ -114,14 +117,14 @@ pub(crate) fn records(families: &[Family<'_>]) -> busbar_plugin_sdk::records::Re
     out
 }
 
-/// Render the model through the same snapshot records and decoder as a scrape.
+/// The exposition of `families` for `scope`: the model written as core's records (`records`) and read
+/// by the plugin's own `snapshot::render`, the path every scrape takes.
 pub(crate) fn render(
     scope: u32,
     families: &[Family<'_>],
 ) -> Result<busbar_plugin_sdk::secure::SecureVec, busbar_plugin_sdk::typed::Fail> {
     use busbar_plugin_sdk::export::{SCOPE_HOOKS, SCOPE_METRICS};
     use busbar_plugin_sdk::typed::export::{Scope, Snapshot};
-
     let scope = match scope {
         SCOPE_METRICS => Scope::METRICS,
         SCOPE_HOOKS => Scope::HOOKS,
