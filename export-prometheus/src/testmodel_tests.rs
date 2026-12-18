@@ -114,57 +114,21 @@ pub(crate) fn records(families: &[Family<'_>]) -> busbar_plugin_sdk::records::Re
     out
 }
 
-/// The exposition of `families` for `scope`: the model fed straight to the exposition engine, the view the
-/// plugin's `snapshot::render` builds from the records core lends (that decode is held by the wire golden).
+/// Render the model through the same snapshot records and decoder as a scrape.
 pub(crate) fn render(
     scope: u32,
     families: &[Family<'_>],
 ) -> Result<busbar_plugin_sdk::secure::SecureVec, busbar_plugin_sdk::typed::Fail> {
-    use busbar_plugin_sdk::export::{
-        FAMILY_COUNTER, FAMILY_GAUGE, FAMILY_HISTOGRAM, FAMILY_SUMMARY, SAMPLE_BUCKET,
-        SAMPLE_COUNT, SAMPLE_QUANTILE, SAMPLE_SUM, SCOPE_HOOKS, SCOPE_METRICS,
-    };
-    use busbar_plugin_sdk::typed::export::FamilyKind;
-    let whole = match scope {
-        SCOPE_METRICS => true,
-        SCOPE_HOOKS => false,
+    use busbar_plugin_sdk::export::{SCOPE_HOOKS, SCOPE_METRICS};
+    use busbar_plugin_sdk::typed::export::{Scope, Snapshot};
+
+    let scope = match scope {
+        SCOPE_METRICS => Scope::METRICS,
+        SCOPE_HOOKS => Scope::HOOKS,
         _ => return Ok(busbar_plugin_sdk::secure::SecureVec::new()),
     };
-    let samples = families.iter().map(|f| f.samples.len()).sum();
-    let labels = families
-        .iter()
-        .flat_map(|f| &f.samples)
-        .map(|s| s.labels.len() + usize::from(matches!(s.role, SAMPLE_BUCKET | SAMPLE_QUANTILE)))
-        .sum();
-    let mut view =
-        crate::exposition::Snapshot::with_capacity(whole, families.len(), samples, labels);
-    for f in families {
-        for s in &f.samples {
-            let (suffix, bound) = match s.role {
-                SAMPLE_QUANTILE => ("", Some("quantile")),
-                SAMPLE_BUCKET => ("_bucket", Some("le")),
-                SAMPLE_SUM => ("_sum", None),
-                SAMPLE_COUNT => ("_count", None),
-                _ => ("", None),
-            };
-            for &(key, value) in &s.labels {
-                view.label(key, value);
-            }
-            if let Some(key) = bound {
-                view.bound(key, s.bound);
-            }
-            view.sample(suffix, s.value);
-        }
-        let kind = match f.kind {
-            FAMILY_COUNTER => FamilyKind::Counter,
-            FAMILY_GAUGE => FamilyKind::Gauge,
-            FAMILY_HISTOGRAM => FamilyKind::Histogram,
-            FAMILY_SUMMARY => FamilyKind::Summary,
-            _ => FamilyKind::Untyped,
-        };
-        view.family(kind, f.name, f.help);
-    }
-    view.render(crate::MAX_OUT)
+    let snapshot = records(families);
+    crate::snapshot::render(scope, Snapshot::new(snapshot.as_bytes()))
 }
 
 /// The exposition of `families` for `scope`, as text.

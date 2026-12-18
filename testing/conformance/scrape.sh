@@ -28,7 +28,35 @@ fetch=$(
       --arg digest "${digest%% *}" '{url:$url,sha256:$digest}'
   done | jq -s .
 )
-read -r data_port port < <(shuf -i 20000-49000 -n 2 | paste -sd ' ' -)
+pick_free_ports() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import socket
+socks, ports = [], []
+for _ in range(2):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    ports.append(str(s.getsockname()[1]))
+    socks.append(s)
+for s in socks:
+    s.close()
+print(" ".join(ports))
+'
+    return
+  fi
+  local picked=() candidate
+  for candidate in $(shuf -i 20000-49000 -n 32); do
+    if ! (exec 3<>"/dev/tcp/127.0.0.1/$candidate") 2>/dev/null; then
+      picked+=("$candidate")
+      if [ "${#picked[@]}" -eq 2 ]; then
+        printf '%s %s\n' "${picked[0]}" "${picked[1]}"
+        return
+      fi
+    fi
+  done
+  shuf -i 20000-49000 -n 2 | paste -sd ' ' -
+}
+read -r data_port port < <(pick_free_ports)
 openssl rand -hex 32 | tr -d '\n' > "$work/signing.key"
 openssl rand -hex 32 | tr -d '\n' > "$work/token"
 digest=$(sha256sum "$work/token")

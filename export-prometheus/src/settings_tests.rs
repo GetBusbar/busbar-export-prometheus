@@ -39,6 +39,24 @@ fn an_unknown_setting_is_refused_and_named() {
 }
 
 #[test]
+fn an_unknown_setting_with_control_chars_or_long_name_stays_one_bounded_line() {
+    let err =
+        check(br#"{"buffer_seconds":60,"x\nERROR forged\r\t":1}"#).expect_err("unknown field");
+    assert_eq!(err.code(), R_CONFIG);
+    assert!(!err.text().contains('\n'), "{}", err.text());
+    assert!(!err.text().contains('\r'), "{}", err.text());
+    assert!(!err.text().contains('\t'), "{}", err.text());
+    assert!(err.text().contains("\\n"), "{}", err.text());
+
+    let long_key = "k".repeat(1000);
+    let bag = format!(r#"{{"buffer_seconds":60,"{long_key}":1}}"#);
+    let err = check(bag.as_bytes()).expect_err("long unknown field");
+    assert_eq!(err.code(), R_CONFIG);
+    assert!(err.text().len() <= 270, "{}", err.text().len());
+    assert!(err.text().ends_with("..."), "{}", err.text());
+}
+
+#[test]
 fn a_missing_retention_window_is_refused_and_named() {
     let err = check(br#"{}"#).expect_err("buffer_seconds is required");
     assert_eq!(err.code(), R_CONFIG);
@@ -117,8 +135,8 @@ fn its_settings_refusals_are_the_configurations_words() {
         vec![
             "the `module: prometheus` export instance sets settings.buffer_seconds: 0, which \
              retains no observations — every scrape would report empty quantiles while still paying \
-             the recording cost. Name a positive retention window in seconds, or remove the \
-             instance to turn metrics off"
+             the recording cost. Name a positive retention window in seconds, or set \
+             telemetry.enabled: false to disable /metrics"
                 .to_string()
         ]
     );
