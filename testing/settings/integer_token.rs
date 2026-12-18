@@ -103,19 +103,23 @@ impl Tokens<'_> {
         Ok(match self.peek() {
             b'{' => {
                 self.at += 1;
-                let mut object = Vec::new();
+                let mut members = Vec::new();
+                let mut seen = std::collections::BTreeSet::new();
                 while self.peek() != b'}' {
                     let key = self.string()?;
+                    if !seen.insert(key.clone()) {
+                        return Err(sonic_rs::from_slice::<u8>(b"").unwrap_err());
+                    }
                     self.peek();
                     self.at += 1; // `:`
                     let value = self.value()?;
-                    object.push((key, value));
+                    members.push((key, value));
                     if self.peek() == b',' {
                         self.at += 1;
                     }
                 }
                 self.at += 1;
-                Value::Object(object.into_iter().collect())
+                Value::Object(members.into_iter().collect())
             }
             b'[' => {
                 self.at += 1;

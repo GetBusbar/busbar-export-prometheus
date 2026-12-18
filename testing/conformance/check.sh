@@ -22,7 +22,9 @@ case "$CONFORMANCE_SUITE" in
     if printf '# HELP example An example gauge.\n# TYPE example gauge\nexample 1\n' | "$tools/promtool" check metrics > "$CONFORMANCE_OUT/reference.log" 2>&1; then
       control=pass
     fi
-    if ! printf 'broken{\n' | "$tools/promtool" check metrics > "$CONFORMANCE_OUT/broken.log" 2>&1; then
+    broken_rc=0
+    printf 'broken{\n' | "$tools/promtool" check metrics > "$CONFORMANCE_OUT/broken.log" 2>&1 || broken_rc=$?
+    if [ "$broken_rc" -eq 1 ] && grep -qiE 'error while parsing|unexpected|parse|invalid' "$CONFORMANCE_OUT/broken.log"; then
       negative=graded-red
     fi
     ;;

@@ -30,6 +30,7 @@ const DUPLICATE_SERIES: &str = "two metric samples share one name and label set"
 const BAD_BUCKETS: &str =
     "a histogram's buckets are not ascending, cumulative and closed by +Inf holding its count";
 const BAD_QUANTILES: &str = "a summary's quantiles are not ascending between 0 and 1";
+const BAD_SUMMARY_COUNT: &str = "a summary's count must be a non-negative integer";
 
 fn invalid(why: &'static str) -> Fail {
     Fail::refused_because(R_INVALID, why)
@@ -120,10 +121,12 @@ struct Series {
 }
 
 impl Series {
-    fn add(&mut self, sample: &Sample) -> Result<(), Fail> {
+    fn add(&mut self, family_kind: FamilyKind, sample: &Sample) -> Result<(), Fail> {
         let (value, bound) = (sample.number, sample.bound);
         match sample.role {
-            Role::Bucket if bound.is_nan() || value.is_nan() => Err(invalid(BAD_BUCKETS)),
+            Role::Bucket if bound.is_nan() || !value.is_finite() || value < 0.0 => {
+                Err(invalid(BAD_BUCKETS))
+            }
             Role::Bucket if self.bucket.is_some_and(|(_, below)| value < below) => {
                 Err(invalid(BAD_BUCKETS))
             }
@@ -139,17 +142,35 @@ impl Series {
                 Ok(())
             }
             Role::Sum => once(std::mem::replace(&mut self.sum, true)),
-            Role::Count => once(self.count.replace(value).is_some()),
+            Role::Count => {
+                once(self.count.replace(value).is_some())?;
+                match family_kind {
+                    FamilyKind::Histogram if !value.is_finite() || value < 0.0 => {
+                        Err(invalid(BAD_BUCKETS))
+                    }
+                    FamilyKind::Summary
+                        if !value.is_finite()
+                            || value < 0.0
+                            || value.fract() != 0.0
+                            || value >= 18_446_744_073_709_551_616.0 =>
+                    {
+                        Err(invalid(BAD_SUMMARY_COUNT))
+                    }
+                    _ => Ok(()),
+                }
+            }
             Role::Value | Role::Unknown => once(std::mem::replace(&mut self.value, true)),
         }
     }
 
-    /// A series with buckets closes with its `+Inf` bucket, which holds its count.
-    fn close(&self) -> Result<(), Fail> {
+    /// A populated histogram series closes with its `+Inf` bucket holding its count.
+    fn close(&self, family_kind: FamilyKind) -> Result<(), Fail> {
+        if family_kind != FamilyKind::Histogram {
+            return Ok(());
+        }
         match (self.bucket, self.count) {
-            (Some((bound, _)), _) if bound != f64::INFINITY => Err(invalid(BAD_BUCKETS)),
-            (Some((_, all)), Some(count)) if all != count => Err(invalid(BAD_BUCKETS)),
-            _ => Ok(()),
+            (Some((bound, all)), Some(count)) if bound == f64::INFINITY && all == count => Ok(()),
+            _ => Err(invalid(BAD_BUCKETS)),
         }
     }
 }
@@ -202,8 +223,8 @@ struct SeriesRun<'s, 'a> {
 impl Ord for SeriesRun<'_, '_> {
     fn cmp(&self, other: &Self) -> Ordering {
         self.view
-            .series(self.start, self.aside)
-            .cmp(other.view.series(other.start, other.aside))
+            .canonical(self.start, self.aside)
+            .cmp(other.view.canonical(other.start, other.aside))
             // Equal series keep their encounter order, even across families.
             .then_with(|| self.start.cmp(&other.start))
     }
@@ -317,6 +338,62 @@ impl PartialEq for Canon<'_, '_> {
 }
 
 impl Eq for Canon<'_, '_> {}
+
+/// A sample identified by its final wire metric name (including role suffix) and full canonical
+/// label set, for detecting cross-family duplicate wire series.
+struct WireSeries<'s, 'a> {
+    view: &'s Snapshot<'a>,
+    family: usize,
+    sample: usize,
+}
+
+impl WireSeries<'_, '_> {
+    fn wire_name(&self) -> (&[u8], &[u8]) {
+        let base = self.view.get(self.view.families[self.family].name);
+        let suffix = spelling(self.view.samples[self.sample].role).0.as_bytes();
+        (base, suffix)
+    }
+
+    fn same_identity(&self, other: &Self) -> bool {
+        let (ab, asfx) = self.wire_name();
+        let (bb, bsfx) = other.wire_name();
+        ab.iter().chain(asfx).eq(bb.iter().chain(bsfx))
+            && self
+                .view
+                .canonical(self.sample, None)
+                .eq(other.view.canonical(other.sample, None))
+    }
+}
+
+impl Ord for WireSeries<'_, '_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let (ab, asfx) = self.wire_name();
+        let (bb, bsfx) = other.wire_name();
+        ab.iter()
+            .chain(asfx)
+            .cmp(bb.iter().chain(bsfx))
+            .then_with(|| {
+                self.view
+                    .canonical(self.sample, None)
+                    .cmp(other.view.canonical(other.sample, None))
+            })
+            .then_with(|| self.sample.cmp(&other.sample))
+    }
+}
+
+impl PartialOrd for WireSeries<'_, '_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for WireSeries<'_, '_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for WireSeries<'_, '_> {}
 
 /// Where the rendering goes: its size counted, then its bytes written.
 trait Sink {
@@ -499,6 +576,28 @@ impl<'a> Snapshot<'a> {
     /// Every family is named, and families sharing a wire name share its `# TYPE` word: a parser
     /// refuses a second `# TYPE` for one name.
     fn check_names(&self) -> Result<(), Fail> {
+        let mut last: Option<&Family<'a>> = None;
+        let mut check_family = |family_idx: usize| -> Result<(), Fail> {
+            let family = &self.families[family_idx];
+            let name = self.get(family.name);
+            if name.is_empty() {
+                return Err(invalid(EMPTY_NAME));
+            }
+            let clash = last.is_some_and(|prev| {
+                self.get(prev.name) == name && kind(prev.kind).0 != kind(family.kind).0
+            });
+            if clash {
+                return Err(invalid(KIND_CLASH));
+            }
+            last = Some(family);
+            Ok(())
+        };
+        if !self.whole {
+            for &family in &self.ranked {
+                check_family(family)?;
+            }
+            return Ok(());
+        }
         let mut heap = BinaryHeap::with_capacity(self.families.len());
         for family in 0..self.families.len() {
             heap.push(Reverse(Ranked {
@@ -507,20 +606,8 @@ impl<'a> Snapshot<'a> {
                 by_name: true,
             }));
         }
-        let mut last: Option<&Family<'a>> = None;
         while let Some(Reverse(next)) = heap.pop() {
-            let family = &self.families[next.family];
-            let name = self.get(family.name);
-            if name.is_empty() {
-                return Err(invalid(EMPTY_NAME));
-            }
-            let clash = last.is_some_and(|last| {
-                self.get(last.name) == name && kind(last.kind).0 != kind(family.kind).0
-            });
-            if clash {
-                return Err(invalid(KIND_CLASH));
-            }
-            last = Some(family);
+            check_family(next.family)?;
         }
         Ok(())
     }
@@ -550,7 +637,7 @@ impl<'a> Snapshot<'a> {
                     if key.is_empty() {
                         return Err(invalid(EMPTY_KEY));
                     }
-                    if label < own && Some(key) == aside {
+                    if label < own && (Some(key) == aside || key == b"__name__") {
                         return Err(invalid(RESERVED_LABEL));
                     }
                     keys.push(Reverse(Keyed { view: self, label }));
@@ -570,7 +657,8 @@ impl<'a> Snapshot<'a> {
         Ok(())
     }
 
-    /// Within each block no two samples are one series, and every distribution series is whole.
+    /// Within each block no two samples are one series, every distribution series is whole, and
+    /// across all families no two samples share a final wire name and canonical label set.
     fn check_series(&self) -> Result<(), Fail> {
         let mut checked = Ok(());
         let mut heap = BinaryHeap::new();
@@ -579,7 +667,31 @@ impl<'a> Snapshot<'a> {
                 checked = self.check_block(group, &mut heap);
             }
         });
-        checked
+        checked?;
+        self.check_cross_family_series()
+    }
+
+    fn check_cross_family_series(&self) -> Result<(), Fail> {
+        let mut heap = BinaryHeap::with_capacity(self.samples.len());
+        for (family, fam) in self.families.iter().enumerate() {
+            for sample in fam.samples.clone() {
+                heap.push(Reverse(WireSeries {
+                    view: self,
+                    family,
+                    sample,
+                }));
+            }
+        }
+        let mut prev: Option<WireSeries<'_, '_>> = None;
+        while let Some(Reverse(next)) = heap.pop() {
+            if let Some(p) = &prev {
+                if p.same_identity(&next) {
+                    return Err(invalid(DUPLICATE_SERIES));
+                }
+            }
+            prev = Some(next);
+        }
+        Ok(())
     }
 
     fn check_block<'s>(
@@ -587,7 +699,8 @@ impl<'a> Snapshot<'a> {
         group: &[usize],
         heap: &mut BinaryHeap<Reverse<Canon<'s, 'a>>>,
     ) -> Result<(), Fail> {
-        let aside = kind(self.families[group[0]].kind).2;
+        let family_kind = self.families[group[0]].kind;
+        let aside = kind(family_kind).2;
         heap.clear();
         for &f in group {
             for sample in self.families[f].samples.clone() {
@@ -607,31 +720,22 @@ impl<'a> Snapshot<'a> {
                         .canonical(s, aside)
                         .eq(self.canonical(next.sample, aside)) => {}
                 Some(_) => {
-                    series.close()?;
+                    series.close(family_kind)?;
                     series = Series::default();
                     first = Some(next.sample);
                 }
                 None => first = Some(next.sample),
             }
-            series.add(&self.samples[next.sample])?;
+            series.add(family_kind, &self.samples[next.sample])?;
         }
-        series.close()
-    }
-
-    /// The series of sample `s`: its labels as written, the one named `aside` left out.
-    fn series<'s>(
-        &'s self,
-        s: usize,
-        aside: Option<&'static [u8]>,
-    ) -> impl Iterator<Item = (&'s [u8], &'s [u8])> {
-        self.labels[self.samples[s].labels.clone()]
-            .iter()
-            .map(|&(key, value)| (self.get(key), self.get(value)))
-            .filter(move |&(key, _)| Some(key) != aside)
+        if first.is_some() {
+            series.close(family_kind)?;
+        }
+        Ok(())
     }
 
     /// The series of sample `s` whatever order its labels came in: its labels by key, the one
-    /// named `aside` left out.
+    /// named `aside` and empty-valued labels left out.
     fn canonical<'s>(
         &'s self,
         s: usize,
@@ -643,7 +747,7 @@ impl<'a> Snapshot<'a> {
                 let (key, value) = self.labels[label];
                 (self.get(key), self.get(value))
             })
-            .filter(move |&(key, _)| Some(key) != aside)
+            .filter(move |&(key, value)| Some(key) != aside && !value.is_empty())
     }
 
     /// Every block of the exposition in order, handed to `each` as its families and its range of
@@ -688,7 +792,8 @@ impl<'a> Snapshot<'a> {
                 for &f in group {
                     let mut rest = view.families[f].samples.clone();
                     while let Some(start) = rest.next() {
-                        let same = |&n: &usize| view.series(n, aside).eq(view.series(start, aside));
+                        let same =
+                            |&n: &usize| view.canonical(n, aside).eq(view.canonical(start, aside));
                         let end = start + 1 + rest.clone().take_while(same).count();
                         runs.push(Reverse(SeriesRun {
                             view,
