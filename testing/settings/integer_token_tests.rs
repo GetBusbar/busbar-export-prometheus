@@ -197,7 +197,7 @@ fn settings_schema_profile_preserves_nullable_integer_type_unions() {
 #[test]
 fn settings_instance_keeps_the_document_and_reads_numbers_as_the_typed_reader() {
     let text = " {\"a\" : [ 1 , \"x\\\"y\\u00e9\" , true , false , null , {\"b\":-2,\"\":[]} ] ,\n\
-        \"c\":0,\"d\":{},\"c\":1.5,\"e\":18446744073709551615,\"f\":-9223372036854775808} ";
+        \"c\":1.5,\"d\":{},\"e\":18446744073709551615,\"f\":-9223372036854775808} ";
     let document = instance(text.as_bytes()).unwrap();
     assert_eq!(document, json(text.as_bytes()));
     assert_eq!(
@@ -205,6 +205,7 @@ fn settings_instance_keeps_the_document_and_reads_numbers_as_the_typed_reader() 
         json(r#"[1,"x\"yé",true,false,null,{"b":-2,"":[]}]"#.as_bytes())
     );
     assert_eq!(document["c"], Value::from(1.5));
+    assert!(instance(br#"{"c":0,"c":1.5}"#).is_err());
     for token in ["-0", "-0.0", "0e0", "1.0", "18446744073709551616"] {
         let read = instance(token.as_bytes()).unwrap();
         assert_eq!(

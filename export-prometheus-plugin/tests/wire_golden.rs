@@ -11,7 +11,9 @@ use busbar_plugin_sdk::export::{
     SAMPLE_BUCKET, SAMPLE_COUNT, SAMPLE_QUANTILE, SAMPLE_SUM, SAMPLE_VALUE, SCOPE_HOOKS,
     SCOPE_METRICS,
 };
-use busbar_plugin_sdk::records::{Reply, Writer};
+use busbar_plugin_sdk::records::{tag as rec_tag, FailRec, Records, Reply, Writer};
+use busbar_plugin_sdk::typed::failed::F_LIMIT;
+use busbar_plugin_sdk::types::Status;
 
 /// One sample record: its role, value and bound, then its labels (a `(tag, key, value)` each).
 fn sample(role: u32, value: f64, bound: f64, labels: &[(u16, &str, &[u8])]) -> Reply {
@@ -302,10 +304,6 @@ fn the_wire_is_the_recorded_golden() {
 #[test]
 fn a_body_at_the_framed_answer_limit_renders_and_one_byte_more_fails_f_limit() {
     let plugin = &busbar_export_prometheus_plugin::PLUGIN;
-    let too_large: String = b"the rendered snapshot exceeds the export answer limit"
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
     // `# TYPE g gauge\n` and `g{k="` `"} 1\n` around the value; `/metrics` closes with a blank line.
     for (scope, body_limit, around) in [
         (SCOPE_METRICS, 16_777_168usize, 26),
@@ -340,13 +338,40 @@ fn a_body_at_the_framed_answer_limit_renders_and_one_byte_more_fails_f_limit() {
                 .lines()
                 .find(|line| line.starts_with("render.0 "))
                 .expect("a render crossing");
-            let head = &render[..render.len().min(96)];
+            let mut parts = render.split_whitespace();
+            let _label = parts.next().unwrap();
+            let status: u32 = parts.next().unwrap().parse().unwrap();
+            let hex = parts.next().unwrap();
+            let mut answer = Vec::with_capacity(hex.len() / 2);
+            let (pairs, rem) = hex.as_bytes().as_chunks::<2>();
+            assert!(rem.is_empty(), "scope {scope}: odd hex length");
+            for pair in pairs {
+                let s = std::str::from_utf8(pair).unwrap();
+                answer.push(u8::from_str_radix(s, 16).unwrap());
+            }
             if over == 0 {
-                assert!(render.starts_with("render.0 0 "), "scope {scope}: {head}");
+                assert_eq!(status, Status::OK.0, "scope {scope}");
+                let has_body = Records::new(&answer)
+                    .map(|r| r.expect("valid record"))
+                    .any(|r| r.tag == tag::BODY);
+                assert!(has_body, "scope {scope} expected BODY record");
             } else {
-                assert!(
-                    !render.starts_with("render.0 0 ") && render.contains(&too_large),
-                    "scope {scope}, one byte over: {head}"
+                assert_eq!(status, Status::FAILED.0, "scope {scope}, one byte over");
+                let recs: Vec<_> = Records::new(&answer)
+                    .map(|r| r.expect("valid fail record"))
+                    .collect();
+                assert_eq!(
+                    recs.len(),
+                    1,
+                    "scope {scope}, expected only FAIL record (no BODY or CONTENT_TYPE)"
+                );
+                assert_eq!(recs[0].tag, rec_tag::FAIL);
+                let (fail, tail) = recs[0].pod_tail::<FailRec>().expect("FailRec");
+                assert_eq!(fail.status, Status::FAILED.0);
+                assert_eq!(fail.code, F_LIMIT);
+                assert_eq!(
+                    std::str::from_utf8(tail).unwrap(),
+                    "the rendered snapshot exceeds the export answer limit"
                 );
             }
         }
