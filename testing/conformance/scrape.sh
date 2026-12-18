@@ -86,6 +86,14 @@ for attempt in 1 2 3; do
     kill -0 "$pid" 2>/dev/null || break
     sleep 1
   done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null || true
+    for _ in $(seq 1 25); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.2
+    done
+    kill -KILL "$pid" 2>/dev/null || true
+  fi
   wait "$pid" 2>/dev/null || true
   pid=
   if [ "$attempt" -lt 3 ] && grep -qiE 'address already in use|bind' "$CONFORMANCE_OUT/subject.log" 2>/dev/null; then

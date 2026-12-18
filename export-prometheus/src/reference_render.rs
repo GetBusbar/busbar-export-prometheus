@@ -110,8 +110,24 @@ fn valid(families: &[MetricFamily]) -> bool {
             let reserved = s
                 .labels
                 .iter()
-                .any(|(k, _)| Some(k.as_str()) == aside(&f.kind));
+                .any(|(k, _)| Some(k.as_str()) == aside(&f.kind) || k == "__name__");
             if !holds || !keyed || reserved {
+                return false;
+            }
+        }
+    }
+    let mut wire_seen: BTreeSet<(&str, Vec<(&str, &str)>)> = BTreeSet::new();
+    for f in families {
+        for s in &f.samples {
+            let mut key: Vec<(&str, &str)> = s
+                .labels
+                .iter()
+                .chain(&s.bound)
+                .filter(|(_, v)| !v.is_empty())
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            key.sort();
+            if !wire_seen.insert((s.name.as_str(), key)) {
                 return false;
             }
         }
@@ -121,24 +137,26 @@ fn valid(families: &[MetricFamily]) -> bool {
         blocks.entry(&f.name).or_default().push(f);
     }
     blocks.into_iter().all(|(name, group)| {
+        let fkind = group[0].kind.as_str();
         let mut series: BTreeMap<Vec<(&str, &str)>, Vec<&MetricSample>> = BTreeMap::new();
         for s in group.iter().flat_map(|f| &f.samples) {
             let mut key: Vec<(&str, &str)> = s
                 .labels
                 .iter()
+                .filter(|(_, v)| !v.is_empty())
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
             key.sort();
             series.entry(key).or_default().push(s);
         }
-        series.values().all(|samples| whole(name, samples))
+        series.values().all(|samples| whole(fkind, name, samples))
     })
 }
 
 /// Whether one series' samples, in the order handed, hold each role once and a whole distribution:
 /// buckets ascending, cumulative and closed by `+Inf` holding the count, quantiles ascending in
 /// `[0, 1]`.
-fn whole(name: &str, samples: &[&MetricSample]) -> bool {
+fn whole(fkind: &str, name: &str, samples: &[&MetricSample]) -> bool {
     let number = |s: &str| s.parse::<f64>().expect("a spelled number");
     let (mut value, mut sum, mut count) = (false, false, None);
     let (mut buckets, mut quantiles) = (Vec::new(), Vec::new());
@@ -164,14 +182,29 @@ fn whole(name: &str, samples: &[&MetricSample]) -> bool {
     let ascending = |xs: &[f64]| xs.windows(2).all(|w| w[0] < w[1]);
     let bounds: Vec<f64> = buckets.iter().map(|b| b.0).collect();
     let values: Vec<f64> = buckets.iter().map(|b| b.1).collect();
-    buckets.iter().all(|(b, v)| !b.is_nan() && !v.is_nan())
+    let count_ok = match (fkind, count) {
+        ("histogram", Some(c)) => c.is_finite() && c >= 0.0,
+        ("summary", Some(c)) => {
+            c.is_finite() && c >= 0.0 && c.fract() == 0.0 && c < 18_446_744_073_709_551_616.0
+        }
+        _ => true,
+    };
+    let hist_closed = if fkind == "histogram" {
+        buckets
+            .last()
+            .is_some_and(|&(b, all)| b == f64::INFINITY && count == Some(all))
+    } else {
+        true
+    };
+    buckets
+        .iter()
+        .all(|(b, v)| !b.is_nan() && v.is_finite() && *v >= 0.0)
         && ascending(&bounds[..])
         && values.windows(2).all(|w| w[0] <= w[1])
         && quantiles.iter().all(|q| (0.0..=1.0).contains(q))
         && ascending(&quantiles[..])
-        && buckets
-            .last()
-            .is_none_or(|&(b, all)| b == f64::INFINITY && count.is_none_or(|c| c == all))
+        && count_ok
+        && hist_closed
 }
 
 /// The hook exposition, or `None` when it is refused.
@@ -265,11 +298,13 @@ fn ordered_series<'a>(
 ) -> impl Iterator<Item = &'a MetricSample> {
     let mut series: BTreeMap<Vec<(&str, &str)>, Vec<&MetricSample>> = BTreeMap::new();
     for sample in samples {
-        let key = sample
+        let mut key: Vec<(&str, &str)> = sample
             .labels
             .iter()
+            .filter(|(_, v)| !v.is_empty())
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
+        key.sort();
         series.entry(key).or_default().push(sample);
     }
     series.into_values().flatten()

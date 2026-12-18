@@ -390,6 +390,45 @@ fn snapshots_no_parser_reads_as_one_exposition_are_refused_invalid() {
             )],
             "two metric samples share one name and label set",
         ),
+        (
+            vec![family(
+                FAMILY_HISTOGRAM,
+                "h",
+                None,
+                vec![part(SAMPLE_COUNT, 1.0, f64::NAN, &[])],
+            )],
+            "a histogram's buckets are not ascending, cumulative and closed by +Inf holding its count",
+        ),
+        (
+            vec![family(
+                FAMILY_HISTOGRAM,
+                "h",
+                None,
+                vec![part(SAMPLE_BUCKET, 1.0, f64::INFINITY, &[])],
+            )],
+            "a histogram's buckets are not ascending, cumulative and closed by +Inf holding its count",
+        ),
+        (
+            vec![family(
+                FAMILY_HISTOGRAM,
+                "h",
+                None,
+                vec![
+                    part(SAMPLE_BUCKET, -1.0, f64::INFINITY, &[]),
+                    part(SAMPLE_COUNT, -1.0, f64::NAN, &[]),
+                ],
+            )],
+            "a histogram's buckets are not ascending, cumulative and closed by +Inf holding its count",
+        ),
+        (
+            vec![family(
+                FAMILY_SUMMARY,
+                "s",
+                None,
+                vec![part(SAMPLE_COUNT, 1.5, f64::NAN, &[])],
+            )],
+            "a summary's count must be a non-negative integer",
+        ),
     ];
     for (families, words) in cases {
         let expected = (R_INVALID, words.to_string());
@@ -623,10 +662,13 @@ fn edge_cases_render_as_the_reference_renders_them() {
                 Some("h"),
                 vec![
                     part(SAMPLE_BUCKET, 1.0, f64::INFINITY, &[("p", "b")]),
+                    part(SAMPLE_COUNT, 1.0, f64::NAN, &[("p", "b")]),
                     part(SAMPLE_BUCKET, 0.5, 1.0, &[("p", "a")]),
-                    part(SAMPLE_BUCKET, 0.99, f64::INFINITY, &[("quantile", "z")]),
+                    part(SAMPLE_BUCKET, 1.0, f64::INFINITY, &[("quantile", "z")]),
+                    part(SAMPLE_COUNT, 1.0, f64::NAN, &[("quantile", "z")]),
                     part(SAMPLE_BUCKET, 1e21, f64::INFINITY, &[("p", "a")]),
                     part(SAMPLE_SUM, 0.1, f64::NAN, &[("p", "a")]),
+                    part(SAMPLE_COUNT, 1e21, f64::NAN, &[("p", "a")]),
                 ],
             ),
             family(
@@ -637,7 +679,7 @@ fn edge_cases_render_as_the_reference_renders_them() {
                     part(SAMPLE_QUANTILE, 1.0, 0.5, &[("p", "b")]),
                     part(SAMPLE_QUANTILE, -2.0, 0.99, &[("p", "a")]),
                     part(SAMPLE_QUANTILE, 0.5, 0.5, &[("le", "x")]),
-                    part(SAMPLE_COUNT, 0.1, f64::NAN, &[("p", "a")]),
+                    part(SAMPLE_COUNT, 1.0, f64::NAN, &[("p", "a")]),
                 ],
             ),
             family(
@@ -956,7 +998,10 @@ fn a_gauge_renders_between_the_counters_and_the_histograms_whatever_its_name() {
             FAMILY_HISTOGRAM,
             "busbar_aa_seconds",
             None,
-            vec![part(SAMPLE_BUCKET, 1.0, f64::INFINITY, &[])],
+            vec![
+                part(SAMPLE_BUCKET, 1.0, f64::INFINITY, &[]),
+                part(SAMPLE_COUNT, 1.0, f64::NAN, &[]),
+            ],
         ),
         family(FAMILY_GAUGE, "busbar_zz_gauge", None, vec![value(1.0, &[])]),
         family(
@@ -993,15 +1038,18 @@ fn distribution_label_names_remain_ordinary_labels_on_other_families() {
         (FAMILY_SUMMARY, SAMPLE_COUNT, "le"),
     ] {
         let fam = |order: [&'static str; 2]| {
-            family(
-                kind,
-                "m",
-                None,
-                order
-                    .into_iter()
-                    .map(|v| part(role, 1.0, f64::NAN, &[(label, v)]))
-                    .collect(),
-            )
+            let mut samples: Vec<Sample<'static>> = order
+                .into_iter()
+                .map(|v| part(role, 1.0, f64::NAN, &[(label, v)]))
+                .collect();
+            if kind == FAMILY_HISTOGRAM {
+                samples.extend(
+                    order
+                        .into_iter()
+                        .map(|v| part(SAMPLE_BUCKET, 1.0, f64::INFINITY, &[(label, v)])),
+                );
+            }
+            family(kind, "m", None, samples)
         };
         let first = scrape(SCOPE_METRICS, &[fam(["z", "a"])]);
         assert_eq!(

@@ -93,12 +93,10 @@ listener and applies the operator's authentication. The sink adds no listener se
 
 - **`/metrics`**: identifiers are normalized. Families are ordered by kind rank (counters,
   then gauges, then histograms and summaries together, then any other kind) and then by normalized
-  name, so histograms and summaries interleave by name. When two families share a rank and a name,
-  the `# TYPE` word (`histogram` before `summary`) breaks the tie. Families that share both a wire
-  name and a kind are written as one block, with series in a stable order and a blank line closing each block.
-- **`/metrics/hooks`**: family names are written as handed, except that invalid UTF-8 becomes
-  `U+FFFD`. Families are sorted by name, and each
-  family keeps the sample order it was handed. Blocks are not separated by blank lines.
+  name, so histograms and summaries interleave by name. Families that share both a wire
+  name and a kind are written as one block, with series in a stable order and a blank line closing each block. Families of different kinds sharing a normalized name are refused with `R_INVALID`.
+- **`/metrics/hooks`**: family and label identifiers are normalized. Families are sorted by normalized name, and each
+  family keeps the sample order it was handed. Blocks are not separated by blank lines, and families of different kinds sharing a normalized name are refused with `R_INVALID`.
 - Labels, values and HELP text keep the host's existing escaping. A family with no help, or with
   empty help, gets no `# HELP` line. In label values and HELP text, bytes that are not valid UTF-8
   are replaced with `U+FFFD`. In a `/metrics` identifier, each invalid sequence becomes `_`.
@@ -109,8 +107,10 @@ listener and applies the operator's authentication. The sink adds no listener se
 
 ## Limits
 
-The export ABI limits one response body to **16 MiB**. Core may clamp this to its own lower ceiling.
-The sink first counts the exact size of the rendering. If it is larger than 16 MiB, the sink fails
+The complete framed export answer limit is **16 MiB** (`16,777,216` bytes), which includes the
+answer framing headers and content-type record (`16,777,168` bytes maximum body for `GET /metrics`
+and `16,777,160` bytes maximum body for `GET /metrics/hooks`). Core may clamp this to its own lower ceiling.
+The sink first counts the exact size of the rendering. If the framed answer is larger than 16 MiB, the sink fails
 with `F_LIMIT` before allocating the response body, with this error:
 
 ```text

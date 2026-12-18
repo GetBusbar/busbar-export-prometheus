@@ -203,6 +203,19 @@ fn published_settings_schema_matches_the_operator_parser() {
         assert_eq!(profile.is_valid(&document), accepted, "profile: {value}");
         assert_eq!(check(value.as_bytes()).is_ok(), accepted, "native: {value}");
     }
+    for dup in [
+        r#"{"buffer_seconds":60,"buffer_seconds":30}"#,
+        r#"{"buffer_seconds":60,"key_gauge_limit":10,"key_gauge_limit":20}"#,
+    ] {
+        assert!(
+            settings_profile::instance(dup.as_bytes()).is_err(),
+            "profile duplicate key: {dup}"
+        );
+        assert!(
+            check(dup.as_bytes()).is_err(),
+            "native duplicate key: {dup}"
+        );
+    }
 }
 
 #[test]
