@@ -56,34 +56,42 @@ print(" ".join(ports))
   done
   shuf -i 20000-49000 -n 2 | paste -sd ' ' -
 }
-read -r data_port port < <(pick_free_ports)
 openssl rand -hex 32 | tr -d '\n' > "$work/signing.key"
 openssl rand -hex 32 | tr -d '\n' > "$work/token"
 digest=$(sha256sum "$work/token")
 printf 'Authorization: Bearer %s\n' "$(cat "$work/token")" > "$work/auth-header"
-jq -n --arg data "127.0.0.1:$data_port" --arg admin "127.0.0.1:$port" \
-  --arg plugins "$work/plugins" --arg key "$work/signing.key" \
-  --arg digest "${digest%% *}" --argjson fetch "$fetch" '
-  {config_version:1, listen:$data, admin_listen:$admin,
-   secrets:{file:{module:"file"}}, store:{module:"memory"}, providers:{},
-   listen_insecure_transport:{accept:["plaintext"],reason:"Loopback conformance fixture"},
-   admin_listen_insecure_transport:{accept:["plaintext"],reason:"Loopback conformance fixture"},
-   plugins:{enabled:true,dir:$plugins,fetch:$fetch},
-   "identity-providers":{"admin-tokens":{module:"admin-tokens",settings:{sha256:$digest}}},
-   auth:{chain:["keys"],admin_auth:["admin-tokens"],signing_key:{file:$key}},
-   export:{metrics:{module:"prometheus",settings:{buffer_seconds:60}}}}' > "$work/config.yaml"
-(cd "$work" && BUSBAR_CONFIG="$work/config.yaml" exec "$BUSBAR_CONFORMANCE_SUBJECT") \
-  > "$CONFORMANCE_OUT/subject.log" 2>&1 &
-pid=$!
-endpoint="http://127.0.0.1:$port"
-for _ in $(seq 1 30); do
-  if curl --silent --fail --max-time 2 --header "@$work/auth-header" \
-    --output /dev/null "$endpoint/metrics"; then
-    export BUSBAR_PROMETHEUS_ENDPOINT="$endpoint" BUSBAR_PROMETHEUS_TOKEN_FILE="$work/token"
-    return 0
+for attempt in 1 2 3; do
+  read -r data_port port < <(pick_free_ports)
+  jq -n --arg data "127.0.0.1:$data_port" --arg admin "127.0.0.1:$port" \
+    --arg plugins "$work/plugins" --arg key "$work/signing.key" \
+    --arg digest "${digest%% *}" --argjson fetch "$fetch" '
+    {config_version:1, listen:$data, admin_listen:$admin,
+     secrets:{file:{module:"file"}}, store:{module:"memory"}, providers:{},
+     listen_insecure_transport:{accept:["plaintext"],reason:"Loopback conformance fixture"},
+     admin_listen_insecure_transport:{accept:["plaintext"],reason:"Loopback conformance fixture"},
+     plugins:{enabled:true,dir:$plugins,fetch:$fetch},
+     "identity-providers":{"admin-tokens":{module:"admin-tokens",settings:{sha256:$digest}}},
+     auth:{chain:["keys"],admin_auth:["admin-tokens"],signing_key:{file:$key}},
+     export:{metrics:{module:"prometheus",settings:{buffer_seconds:60}}}}' > "$work/config.yaml"
+  (cd "$work" && BUSBAR_CONFIG="$work/config.yaml" exec "$BUSBAR_CONFORMANCE_SUBJECT") \
+    > "$CONFORMANCE_OUT/subject.log" 2>&1 &
+  pid=$!
+  endpoint="http://127.0.0.1:$port"
+  for _ in $(seq 1 30); do
+    if curl --silent --fail --max-time 2 --header "@$work/auth-header" \
+      --output /dev/null "$endpoint/metrics"; then
+      export BUSBAR_PROMETHEUS_ENDPOINT="$endpoint" BUSBAR_PROMETHEUS_TOKEN_FILE="$work/token"
+      return 0
+    fi
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 1
+  done
+  wait "$pid" 2>/dev/null || true
+  pid=
+  if [ "$attempt" -lt 3 ] && grep -qiE 'address already in use|bind' "$CONFORMANCE_OUT/subject.log" 2>/dev/null; then
+    continue
   fi
-  kill -0 "$pid" 2>/dev/null || break
-  sleep 1
+  break
 done
 echo "The signed exporter subject did not serve an authenticated scrape; see subject.log" >&2
 return 1

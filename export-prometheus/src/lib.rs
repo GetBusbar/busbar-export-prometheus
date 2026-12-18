@@ -84,6 +84,8 @@ pub const SETTINGS_SCHEMA: &str = include_str!("../settings.schema.json");
 
 /// The largest answer one scrape may write (core clamps it to its own ceiling).
 const MAX_OUT: usize = 16 << 20;
+/// The head of each answer record (the content type, then the body); a record pads to 8 bytes.
+const RECORD_HEAD: usize = 8;
 
 /// `/metrics`' content type.
 const METRICS_CONTENT_TYPE: &str = "text/plain; version=0.0.4";
@@ -153,6 +155,12 @@ fn content_type(scope: Scope) -> &'static str {
     } else {
         METRICS_CONTENT_TYPE
     }
+}
+
+/// The largest body `scope`'s answer holds: `MAX_OUT` less the content type record and the body's
+/// own record head, so a body within it always fits the answer.
+fn body_limit(scope: Scope) -> usize {
+    MAX_OUT - RECORD_HEAD - content_type(scope).len().next_multiple_of(8) - RECORD_HEAD
 }
 
 // The header a linked build registers and the cdylib crate exports (IF §7.7). `prometheus` is the word an

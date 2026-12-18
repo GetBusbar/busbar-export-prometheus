@@ -52,8 +52,19 @@ fn an_unknown_setting_with_control_chars_or_long_name_stays_one_bounded_line() {
     let bag = format!(r#"{{"buffer_seconds":60,"{long_key}":1}}"#);
     let err = check(bag.as_bytes()).expect_err("long unknown field");
     assert_eq!(err.code(), R_CONFIG);
-    assert!(err.text().len() <= 270, "{}", err.text().len());
+    assert!(
+        err.text().len() <= "settings: ".len() + 256,
+        "{}",
+        err.text().len()
+    );
     assert!(err.text().ends_with("..."), "{}", err.text());
+
+    // Exact 256-byte boundary before truncation + multi-byte boundary safety (L3).
+    let exact_key =
+        "a".repeat(256 - "unknown field ``, expected `buffer_seconds` or `key_gauge_limit`".len());
+    let bag_exact = format!(r#"{{"buffer_seconds":60,"{exact_key}":1}}"#);
+    let err_exact = check(bag_exact.as_bytes()).expect_err("exact boundary");
+    assert!(err_exact.text().len() <= "settings: ".len() + 256);
 }
 
 #[test]
@@ -181,6 +192,8 @@ fn published_settings_schema_matches_the_operator_parser() {
             true,
         ),
         ("{}", false),
+        ("[1]", false),
+        ("[60,2000]", false),
         (r#"{"buffer_seconds":0}"#, false),
         (r#"{"buffer_seconds":"60"}"#, false),
         (r#"{"buffer_seconds":60,"key_gauge_limit":-1}"#, false),

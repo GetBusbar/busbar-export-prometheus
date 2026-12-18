@@ -20,7 +20,7 @@
       "minimum": 0,
       "maximum": 18446744073709551615,
       "default": 2000,
-      "description": "Maximum per-key gauge series emitted by the host on each scrape.",
+      "description": "Maximum number of virtual keys projected into per-key gauges on each scrape (each key can produce several series).",
       "x-busbar-public": true,
       "x-busbar-recorder": "key_gauge_limit",
       "x-busbar-integer-token": "unsigned"

@@ -242,7 +242,11 @@ fn each_scope_answers_its_content_type_within_the_documented_limit() {
 #[test]
 fn render_enforces_max_out_with_f_limit() {
     let name = "m".repeat(2_000);
-    let samples: Vec<_> = (0..9_000).map(|_| value(1.0, &[])).collect();
+    let ids: Vec<String> = (0..9_000).map(|i| i.to_string()).collect();
+    let samples: Vec<_> = ids
+        .iter()
+        .map(|id| value(1.0, &[("i", id.as_str())]))
+        .collect();
     let snap = records(&[family(FAMILY_GAUGE, &name, None, samples)]);
     for scope in [Scope::METRICS, Scope::HOOKS] {
         let Err(err) = render(scope, snap.as_bytes()) else {
